@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { RefreshCw } from 'lucide-react'
+import { RefreshCw, Sparkles } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { AdminInsights } from '@/lib/types'
 
@@ -44,62 +44,59 @@ export function InsightsPanel({ metrics }: { metrics: MetricsInput }) {
   }, [metricsKey])
 
   useEffect(() => {
-    load()
+    void load()
   }, [load])
 
   return (
     <section
-      aria-label="AI Executive Brief"
-      className="rounded-3xl bg-gradient-to-br from-card via-card to-surface/55 p-8 shadow-[0_18px_48px_-16px_rgba(19,38,56,0.09)] sm:p-11"
+      aria-label="Campus Intelligence & Executive Brief"
+      className="rounded-xl border border-[#303C32] bg-[#19211C] p-5 sm:p-6"
     >
-      {/* Header Row */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <span aria-hidden className="h-0.5 w-7 bg-copper" />
-          <p className="text-[11px] font-semibold tracking-[0.18em] text-copper uppercase">
-            AI Executive Brief
-          </p>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#303C32] pb-4">
+        <div className="flex items-center gap-2">
+          <Sparkles className="size-4 text-[#D5F64A]" aria-hidden />
+          <h2 className="text-base font-bold text-[#F5F5ED]">Campus Intelligence &amp; Executive Brief</h2>
         </div>
 
         <button
           type="button"
-          onClick={load}
+          onClick={() => void load()}
           disabled={loading}
-          className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-surface px-4 text-xs font-semibold text-foreground transition-colors hover:bg-surface/80 disabled:opacity-60"
+          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#303C32] bg-[#111714] px-3 text-xs font-semibold text-[#F5F5ED] transition-colors hover:border-[#D5F64A]/50 disabled:opacity-60"
         >
-          <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} aria-hidden />
-          Refresh Brief
+          <RefreshCw className={cn('size-3.5 text-[#D5F64A]', loading && 'animate-spin')} aria-hidden />
+          Refresh brief
         </button>
       </div>
 
       {error ? (
-        <div className="mt-6 rounded-2xl bg-danger-soft/70 px-5 py-4 text-xs text-danger">{error}</div>
+        <div className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-[#F87171]/35 bg-[#F87171]/10 px-4 py-3 text-xs text-[#F87171]">
+          <span>{error}</span>
+          <button type="button" onClick={() => void load()} className="font-bold underline">
+            Retry
+          </button>
+        </div>
       ) : loading && !data ? (
-        <div className="mt-7 flex flex-col gap-3">
-          <div className="h-8 w-2/3 animate-pulse rounded-xl bg-surface" />
-          <div className="h-4 w-full animate-pulse rounded-lg bg-surface" />
-          <div className="h-4 w-4/5 animate-pulse rounded-lg bg-surface" />
+        <div className="mt-4 space-y-2.5">
+          <div className="h-6 w-2/3 animate-pulse rounded bg-[#101713]" />
+          <div className="h-4 w-full animate-pulse rounded bg-[#101713]" />
+          <div className="h-4 w-4/5 animate-pulse rounded bg-[#101713]" />
         </div>
       ) : data ? (
-        <div className="mt-7 flex flex-col gap-9">
-          {/* Editorial Headline */}
-          <h2 className="max-w-4xl font-serif text-2xl font-semibold leading-tight tracking-tight text-foreground sm:text-3xl lg:text-4xl">
-            {data.headline}
-          </h2>
+        <div className="mt-4 flex flex-col gap-5">
+          <p className="text-base font-bold leading-snug text-[#F5F5ED] sm:text-lg">{data.headline}</p>
 
-          {/* Two-Column Executive Intelligence Grid */}
-          <div className="grid gap-8 lg:grid-cols-12">
-            {/* Left: AI Executive Summary & Key Findings */}
-            <div className="flex flex-col gap-7 lg:col-span-7">
+          <div className="grid gap-5 lg:grid-cols-12">
+            <div className="flex flex-col gap-4 lg:col-span-7">
               {data.summaryBullets && data.summaryBullets.length > 0 && (
                 <div>
-                  <p className="mb-3.5 text-[11px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">
+                  <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#A3ACA5]">
                     Executive Summary
                   </p>
-                  <ul className="flex flex-col gap-3">
+                  <ul className="space-y-2">
                     {data.summaryBullets.map((bullet, i) => (
-                      <li key={i} className="flex items-start gap-3 text-sm leading-relaxed text-foreground/90">
-                        <span aria-hidden className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-copper" />
+                      <li key={i} className="flex items-start gap-2.5 text-xs leading-relaxed text-[#F5F5ED]/90 sm:text-sm">
+                        <span aria-hidden className="mt-1.5 size-1.5 shrink-0 rounded-full bg-[#D5F64A]" />
                         <span>{bullet}</span>
                       </li>
                     ))}
@@ -108,71 +105,46 @@ export function InsightsPanel({ metrics }: { metrics: MetricsInput }) {
               )}
 
               {data.findings.length > 0 && (
-                <div>
-                  <p className="mb-3.5 text-[11px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">
-                    Key Risk &amp; Operations Signals
-                  </p>
-                  <div className="grid gap-3.5 sm:grid-cols-3">
-                    {data.findings.slice(0, 3).map((f) => (
-                      <div
-                        key={f.title}
-                        className="flex flex-col gap-2 rounded-2xl bg-surface/55 p-4 transition-colors hover:bg-surface/80"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-                            {f.department}
-                          </span>
-                          <span
-                            className={cn(
-                              'size-2 rounded-full',
-                              f.severity === 'risk'
-                                ? 'bg-danger'
-                                : f.severity === 'watch'
-                                  ? 'bg-warning'
-                                  : 'bg-success',
-                            )}
-                          />
-                        </div>
-                        <p className="text-xs font-semibold leading-snug text-foreground">{f.title}</p>
-                        <p className="text-xs leading-relaxed text-muted-foreground">{f.detail}</p>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  {data.findings.slice(0, 3).map((f) => (
+                    <div
+                      key={f.title}
+                      className="rounded-lg border border-[#303C32] bg-[#101713] p-3.5"
+                    >
+                      <p className="text-xs font-bold text-[#F5F5ED]">{f.title}</p>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[#A3ACA5]">{f.detail}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {data.recommendations && data.recommendations.length > 0 && (
+              <div className="rounded-lg border border-[#303C32] bg-[#101713] p-4 lg:col-span-5">
+                <p className="mb-2.5 text-[11px] font-semibold uppercase tracking-wider text-[#D5F64A]">
+                  Recommended Actions
+                </p>
+                <ol className="space-y-2.5">
+                  {data.recommendations.slice(0, 4).map((act, idx) => (
+                    <li key={idx} className="flex items-start gap-2.5 text-xs leading-relaxed text-[#F5F5ED]/90">
+                      <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-[#D5F64A]/15 font-mono text-[10px] font-bold text-[#D5F64A]">
+                        {idx + 1}
+                      </span>
+                      <div>
+                        <p className="font-medium text-[#F5F5ED]">{act.action}</p>
+                        {(act.owner || act.impact) && (
+                          <p className="mt-0.5 text-[11px] text-[#A3ACA5]">
+                            {act.owner}
+                            {act.owner && act.impact ? ' · ' : ''}
+                            {act.impact}
+                          </p>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Right: Recommended Priority & Action Plan */}
-            <div className="flex flex-col gap-6 lg:col-span-5">
-              {data.recommendedPriority && (
-                <div className="rounded-2xl bg-accent-soft/55 p-6">
-                  <p className="text-[11px] font-semibold tracking-[0.16em] text-copper uppercase">
-                    Recommended Priority
-                  </p>
-                  <p className="mt-2 font-serif text-lg font-semibold leading-snug text-foreground sm:text-xl">
-                    {data.recommendedPriority}
-                  </p>
-                </div>
-              )}
-
-              {data.recommendations.length > 0 && (
-                <div className="rounded-2xl bg-surface/50 p-6">
-                  <p className="mb-3.5 text-[11px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">
-                    Department Action Plan
-                  </p>
-                  <ul className="flex flex-col gap-4">
-                    {data.recommendations.slice(0, 3).map((rec, i) => (
-                      <li key={i} className="flex flex-col gap-1 text-xs">
-                        <p className="font-semibold text-foreground">{rec.action}</p>
-                        <p className="text-muted-foreground">
-                          <span className="font-medium text-copper">{rec.owner}</span> · {rec.impact}
-                        </p>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
           </div>
         </div>
       ) : null}

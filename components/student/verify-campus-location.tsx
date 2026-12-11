@@ -24,12 +24,12 @@ export function EmergencySecurityNotice() {
   return (
     <div
       role="note"
-      className="flex items-start gap-2.5 rounded-xl border border-danger/25 bg-danger-soft/75 px-4 py-3 text-xs leading-relaxed text-danger"
+      className="flex items-start gap-2.5 rounded-xl border border-[#F87171]/35 bg-[#F87171]/10 px-4 py-3 text-xs leading-relaxed text-[#F87171]"
     >
       <PhoneCall className="mt-0.5 size-4 shrink-0" aria-hidden />
       <div>
         <p className="font-semibold">Immediate Danger? Contact Campus Security Directly</p>
-        <p className="mt-0.5 text-danger/90">
+        <p className="mt-0.5 text-[#F5F5ED]/85">
           If there is an active fire, injury, electrical hazard, or security threat, contact Campus Security Control Desk
           (Col. Harish Rathore · <span className="font-medium underline">cso@acropolis.in</span>) or dial emergency
           services (<span className="font-semibold">112</span>) immediately while submitting this report.
@@ -41,20 +41,20 @@ export function EmergencySecurityNotice() {
 
 export function LocationPermissionHelp() {
   return (
-    <div className="rounded-xl border border-border bg-surface/75 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
-      <p className="font-semibold text-foreground">How to re-enable location in browser settings:</p>
+    <div className="rounded-xl border border-[#303C32] bg-[#101713] px-4 py-3 text-xs leading-relaxed text-[#A3ACA5]">
+      <p className="font-semibold text-[#F5F5ED]">How to re-enable location in browser settings:</p>
       <ul className="mt-1.5 list-disc space-y-1 pl-4">
         <li>
-          <strong>Chrome / Edge (Desktop):</strong> Click the lock or tune icon to the left of the address bar, set{' '}
-          <strong>Location</strong> to <strong>Allow</strong>, then click Retry.
+          <strong className="text-[#F5F5ED]">Chrome / Edge (Desktop):</strong> Click the lock or tune icon to the left of the address bar, set{' '}
+          <strong className="text-[#F5F5ED]">Location</strong> to <strong className="text-[#F5F5ED]">Allow</strong>, then click Retry.
         </li>
         <li>
-          <strong>Safari / iOS:</strong> Open <strong>Settings &rarr; Privacy &amp; Security &rarr; Location Services</strong>,
+          <strong className="text-[#F5F5ED]">Safari / iOS:</strong> Open <strong className="text-[#F5F5ED]">Settings &rarr; Privacy &amp; Security &rarr; Location Services</strong>,
           allow Safari Websites, and allow location for this site.
         </li>
         <li>
-          <strong>Android Chrome:</strong> Tap the address bar lock icon &rarr; <strong>Permissions &rarr; Location</strong>{' '}
-          &rarr; <strong>Allow</strong>, and ensure device GPS / Precise location is on.
+          <strong className="text-[#F5F5ED]">Android Chrome:</strong> Tap the address bar lock icon &rarr; <strong className="text-[#F5F5ED]">Permissions &rarr; Location</strong>{' '}
+          &rarr; <strong className="text-[#F5F5ED]">Allow</strong>, and ensure device GPS / Precise location is on.
         </li>
       </ul>
     </div>
@@ -127,18 +127,18 @@ export function VerifyCampusLocation({
   }
 
   return (
-    <div className={cn('flex flex-col gap-4', compact ? 'rounded-2xl border border-border bg-card p-5' : '')}>
+    <div className={cn('flex flex-col gap-4', compact ? 'rounded-2xl border border-[#303C32] bg-[#19211C] p-5' : '')}>
       {isEmergency && <EmergencySecurityNotice />}
 
-      <div className="flex items-start gap-3 rounded-xl bg-surface/70 px-4 py-3.5">
+      <div className="flex items-start gap-3 rounded-xl border border-[#303C32] bg-[#101713] px-4 py-3.5">
         <div
           className={cn(
             'mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl',
             isVerified
-              ? 'bg-success-soft text-success'
+              ? 'bg-[#65D98B]/15 text-[#65D98B]'
               : hasError
-                ? 'bg-danger-soft text-danger'
-                : 'bg-accent-soft text-copper',
+                ? 'bg-[#F87171]/15 text-[#F87171]'
+                : 'bg-[#D5F64A]/15 text-[#D5F64A]',
           )}
         >
           {isChecking ? (
@@ -157,11 +157,11 @@ export function VerifyCampusLocation({
         </div>
 
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <p className="text-sm font-semibold text-foreground">{stateTitle[state]}</p>
-          <p className="text-xs leading-relaxed text-muted-foreground">
+          <p className="text-sm font-semibold text-[#F5F5ED]">{stateTitle[state]}</p>
+          <p className="text-xs leading-relaxed text-[#A3ACA5]">
             Allow location access to check that you&apos;re on campus. We only use it during this submission.
           </p>
-          <p className="text-[11px] text-muted-foreground/85">
+          <p className="text-[11px] text-[#A3ACA5]/80">
             Your GPS coordinates stay private in memory for verification and are never stored or shared in your {actionLabel}.
           </p>
         </div>
@@ -170,7 +170,7 @@ export function VerifyCampusLocation({
       {hasError && message && (
         <div
           role="alert"
-          className="flex items-start gap-2.5 rounded-xl border border-danger/25 bg-danger-soft/80 px-4 py-3 text-xs leading-relaxed text-danger"
+          className="flex items-start gap-2.5 rounded-xl border border-[#F87171]/35 bg-[#F87171]/10 px-4 py-3 text-xs leading-relaxed text-[#F87171]"
         >
           <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />
           <span>{message}</span>
@@ -180,7 +180,7 @@ export function VerifyCampusLocation({
       {showPermissionHelp && <LocationPermissionHelp />}
 
       {(state === 'low_accuracy' || state === 'boundary_overlap' || state === 'timeout') && (
-        <p className="rounded-xl bg-accent-soft/50 px-3.5 py-2.5 text-[11px] leading-relaxed text-foreground">
+        <p className="rounded-xl border border-[#303C32] bg-[#101713] px-3.5 py-2.5 text-[11px] leading-relaxed text-[#F5F5ED]/90">
           Tip: Enable Precise / High Accuracy location on your device, step near a window or outdoors if indoors, and retry.
         </p>
       )}
@@ -191,7 +191,7 @@ export function VerifyCampusLocation({
             type="button"
             disabled={isChecking}
             onClick={onCancel}
-            className="h-10 rounded-xl border bg-card px-4 text-xs font-medium text-foreground transition-colors hover:bg-surface disabled:opacity-60"
+            className="h-10 rounded-xl border border-[#303C32] bg-[#111714] px-4 text-xs font-semibold text-[#F5F5ED] transition-colors hover:border-[#D5F64A]/40 disabled:opacity-60"
           >
             Cancel
           </button>
@@ -203,7 +203,7 @@ export function VerifyCampusLocation({
           type="button"
           disabled={isChecking || isVerified}
           onClick={() => void handleCheckLocation()}
-          className="inline-flex h-10 items-center gap-2 rounded-xl bg-primary px-5 text-xs font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:opacity-60"
+          className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#D5F64A] px-5 text-xs font-bold text-[#111714] transition-opacity hover:opacity-90 disabled:opacity-60"
         >
           {isChecking ? (
             <>
@@ -259,27 +259,32 @@ export function VerifyCampusLocationDialog({
         onClose()
       }}
       aria-labelledby="verify-campus-location-title"
-      className="m-auto w-[calc(100%-1.5rem)] max-w-lg rounded-2xl border bg-card p-0 text-foreground shadow-editorial backdrop:bg-black/45"
+      className="m-auto w-[calc(100%-1.5rem)] max-w-lg rounded-2xl border border-[#303C32] bg-[#19211C] p-0 font-[family-name:var(--font-geist-sans)] text-[#F5F5ED] shadow-2xl backdrop:bg-black/70"
     >
       <div
         className={cn(
-          'flex items-start justify-between gap-4 border-b px-6 py-5',
-          isEmergency ? 'bg-danger-soft/70' : 'bg-surface/60',
+          'flex items-start justify-between gap-4 border-b border-[#303C32] px-6 py-5',
+          isEmergency ? 'bg-[#F87171]/10' : 'bg-[#0A100D]',
         )}
       >
         <div className="flex flex-col gap-1">
-          <span className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-wider text-copper uppercase">
+          <span
+            className={cn(
+              'inline-flex items-center gap-1.5 text-xs font-semibold tracking-wider uppercase',
+              isEmergency ? 'text-[#F87171]' : 'text-[#D5F64A]',
+            )}
+          >
             <MapPin className="size-3.5" aria-hidden />
             Verify Campus Location
           </span>
-          <h2 id="verify-campus-location-title" className="font-serif text-xl font-semibold tracking-tight sm:text-2xl">
+          <h2 id="verify-campus-location-title" className="text-xl font-bold tracking-tight text-[#F5F5ED] sm:text-2xl">
             {isEmergency ? 'Emergency Report · Campus Check' : `Before Opening ${targetLabel}`}
           </h2>
         </div>
         <button
           type="button"
           onClick={onClose}
-          className="rounded-lg p-1.5 text-muted-foreground hover:bg-card hover:text-foreground"
+          className="rounded-lg p-1.5 text-[#A3ACA5] transition-colors hover:bg-[#19211C] hover:text-[#F5F5ED]"
         >
           <X className="size-4" aria-hidden />
           <span className="sr-only">Close</span>
