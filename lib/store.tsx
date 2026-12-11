@@ -1,7 +1,7 @@
 'use client'
 
-import { createContext, useCallback, useContext, useEffect, useState } from 'react'
-import { createSupabaseBrowserClient, isSupabaseBrowserConfigured } from '@/lib/supabase/client'
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { ApiActionError, type CampusLocationSample } from '@/lib/campus-location'
 import type { CampusBootstrapResult, EscalationRecord } from '@/lib/supabase/db'
 import type {
   CampusNotification,
@@ -35,6 +35,15 @@ export interface NewComplaintPayload {
   voiceUsed?: boolean
   imageDataUrl?: string
   imageName?: string
+  evidenceReviewToken?: string
+  selectedStaffId?: string
+  chatbotMetadata?: {
+    categoryId?: string
+    problemId?: string
+    followUpId?: string
+    assignmentMode?: 'auto' | 'manual'
+  }
+  locationCheck: CampusLocationSample
   analysis: TriageAnalysis & { similarReportsCount?: number; estimatedImpactStudents?: number }
 }
 
@@ -72,7 +81,7 @@ interface CampusContextValue {
   requestComplaintInfo: (complaintId: string, staffName: string, question: string) => Promise<void>
   replyToInfoRequest: (complaintId: string, studentName: string, replyText: string) => Promise<void>
   confirmComplaintResolved: (complaintId: string) => Promise<void>
-  reopenComplaint: (complaintId: string, reason: string) => Promise<void>
+  reopenComplaint: (complaintId: string, reason: string, locationCheck: CampusLocationSample) => Promise<void>
   submitComplaintFeedback: (complaintId: string, feedback: Omit<ComplaintFeedback, 'submittedAt'>) => Promise<void>
   reassignComplaint: (complaintId: string, department: DepartmentName, ownerId: string, ownerName: string) => Promise<void>
   escalateComplaint: (complaintId: string, targetTier: 1 | 2 | 3, reason?: string) => Promise<void>
@@ -131,32 +140,57 @@ export function CampusProvider({ children }: { children: React.ReactNode }) {
     refresh()
 
     let bc: BroadcastChannel | null = null
-    if ('BroadcastChannel' in window) {
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
       bc = new BroadcastChannel(CHANNEL_NAME)
       bc.onmessage = () => refresh()
     }
 
-    let sbChannelCleanup: (() => void) | null = null
-    if (isSupabaseBrowserConfigured()) {
-      const sb = createSupabaseBrowserClient()
-      if (sb) {
-        const channel = sb
-          .channel('campusresolve-db-changes')
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'complaints' }, () => refresh())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications' }, () => refresh())
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'complaint_updates' }, () => refresh())
-          .subscribe()
-        sbChannelCleanup = () => {
-          sb.removeChannel(channel)
+    return () => {
+      bc?.close()
+    }
+  }, [refresh])
+
+  const lastWatermarkRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!data.authenticated) {
+      lastWatermarkRef.current = null
+      return
+    }
+
+    let cancelled = false
+    const checkSync = async () => {
+      if (cancelled || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+      try {
+        const res = await fetch('/api/campus/sync', { cache: 'no-store' })
+        if (!res.ok) return
+        const json = (await res.json()) as { ok?: boolean; watermark?: string }
+        if (!json.ok || !json.watermark) return
+        if (lastWatermarkRef.current !== null && lastWatermarkRef.current !== json.watermark) {
+          await refresh()
         }
+        lastWatermarkRef.current = json.watermark
+      } catch {
+        // ignore transient polling failure
       }
     }
 
-    return () => {
-      bc?.close()
-      sbChannelCleanup?.()
+    void checkSync()
+    const interval = window.setInterval(checkSync, 12_000)
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkSync()
+      }
     }
-  }, [refresh])
+    window.addEventListener('focus', onFocusOrVisible)
+    document.addEventListener('visibilitychange', onFocusOrVisible)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(interval)
+      window.removeEventListener('focus', onFocusOrVisible)
+      document.removeEventListener('visibilitychange', onFocusOrVisible)
+    }
+  }, [data.authenticated, refresh])
 
   const seedDatabase = useCallback(async () => {
     const res = await fetch('/api/campus/seed', { method: 'POST' })
@@ -215,7 +249,14 @@ export function CampusProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, payload }),
       })
-      const json = await res.json()
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: string; code?: string } | null
+      if (!res.ok || !json?.ok) {
+        throw new ApiActionError(
+          json?.error || 'Could not complete campus action. Please retry.',
+          res.status,
+          json?.code,
+        )
+      }
       await refresh()
       broadcastChange()
       return json
@@ -230,10 +271,22 @@ export function CampusProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       })
-      const json = (await res.json()) as { ok: boolean; id?: string }
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean
+        id?: string
+        error?: string
+        code?: string
+      } | null
+      if (!res.ok || !json?.ok || !json?.id) {
+        throw new ApiActionError(
+          json?.error || 'Could not submit complaint. Please verify your campus location and retry.',
+          res.status,
+          json?.code,
+        )
+      }
       await refresh()
       broadcastChange()
-      return json.id ?? null
+      return json.id
     },
     [refresh, broadcastChange],
   )
@@ -280,8 +333,8 @@ export function CampusProvider({ children }: { children: React.ReactNode }) {
         confirmComplaintResolved: async (complaintId) => {
           await postAction('confirm_resolved', { complaintId })
         },
-        reopenComplaint: async (complaintId, reason) => {
-          await postAction('reopen_complaint', { complaintId, reason })
+        reopenComplaint: async (complaintId, reason, locationCheck) => {
+          await postAction('reopen_complaint', { complaintId, reason, locationCheck })
         },
         submitComplaintFeedback: async (complaintId, feedback) => {
           await postAction('submit_feedback', { complaintId, ...feedback })

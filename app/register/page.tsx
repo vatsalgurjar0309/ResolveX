@@ -5,6 +5,11 @@ export const metadata: Metadata = {
   title: 'Student Registration · CampusResolve AI',
 }
 
-export default function RegisterPage() {
-  return <AuthPortal initialRole="student" initialMode="register" />
+export default async function RegisterPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ next?: string }>
+}) {
+  const sp = await searchParams
+  return <AuthPortal initialRole="student" initialMode="register" nextPath={sp.next} />
 }

@@ -40,6 +40,36 @@ export interface ComplaintFeedback {
   submittedAt: string
 }
 
+export type EvidenceRelevance =
+  | 'Supports the report'
+  | 'Partially supports the report'
+  | 'Doesn’t show the reported issue'
+  | 'Can’t assess'
+
+export type EvidenceIntegrity =
+  | 'No obvious signs of alteration'
+  | 'Possible alteration — staff review'
+  | 'Can’t assess from the image'
+
+export interface PhotoEvidenceAnalysis {
+  relevance: EvidenceRelevance
+  imageIntegrity: EvidenceIntegrity
+  visibleObservations: string
+  reason: string
+  suggestedNextStep?: string
+  analyzedAt?: string
+  model?: string
+}
+
+export type PhotoEvidenceReview =
+  | ({
+      status: 'verified'
+    } & PhotoEvidenceAnalysis)
+  | {
+      status: 'awaiting_staff_review'
+      analyzedAt?: string
+    }
+
 export interface ImageAssessmentReport {
   imageReceived: boolean
   imageName: string
@@ -108,6 +138,7 @@ export interface Complaint {
   voiceUsed?: boolean
   imageDataUrl?: string
   imageName?: string
+  photoEvidenceReview?: PhotoEvidenceReview
   acceptedByStaff: boolean
   infoRequested: boolean
   infoRequestPrompt?: string

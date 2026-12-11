@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 export default async function StudentPage({
   searchParams,
 }: {
-  searchParams: Promise<{ new?: string; voice?: string }>
+  searchParams: Promise<{ new?: string; voice?: string; ticket?: string }>
 }) {
   const sp = await searchParams
   const session = await getServerSession()
@@ -24,5 +24,11 @@ export default async function StudentPage({
     return <RoleAccessDenied requiredRole="student" currentRole={session.role} currentName={session.name} />
   }
 
-  return <StudentDashboard initialOpenNew={sp.new === '1'} initialOpenVoice={sp.voice === '1'} />
+  return (
+    <StudentDashboard
+      initialOpenNew={sp.new === '1'}
+      initialOpenVoice={sp.voice === '1'}
+      initialTicketId={sp.ticket}
+    />
+  )
 }

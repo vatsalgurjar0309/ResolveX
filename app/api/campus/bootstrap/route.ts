@@ -26,8 +26,31 @@ export async function GET() {
       })
     }
 
+    const matchedUser =
+      data.users.find((u) => u.id === session.userId) ??
+      data.users.find((u) => u.email.toLowerCase() === session.email.toLowerCase())
+
+    if (data.users.length > 0 && !matchedUser) {
+      return Response.json({
+        configured: data.configured,
+        missingEnv: data.missingEnv,
+        schemaReady: data.schemaReady,
+        schemaError: data.schemaError,
+        emptyDatabase: data.emptyDatabase,
+        authenticated: false,
+        currentUser: null,
+        users: [],
+        departments: [],
+        staff: [],
+        categories: [],
+        complaints: [],
+        notifications: [],
+        escalations: [],
+      })
+    }
+
     const currentUser =
-      data.users.find((u) => u.id === session.userId) ?? {
+      matchedUser ?? {
         id: session.userId,
         name: session.name,
         email: session.email,
@@ -47,9 +70,9 @@ export async function GET() {
         users: [currentUser],
         staff: [],
         escalations: [],
-        complaints: data.complaints.filter((c) => c.studentId === session.userId),
+        complaints: data.complaints.filter((c) => c.studentId === currentUser.id),
         notifications: data.notifications.filter(
-          (n) => n.recipientRole === 'student' && (!n.recipientId || n.recipientId === session.userId),
+          (n) => n.recipientRole === 'student' && (!n.recipientId || n.recipientId === currentUser.id),
         ),
       })
     }

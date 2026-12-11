@@ -17,13 +17,21 @@ export interface SessionUser {
   exp: number
 }
 
+export function getSessionSecret(): string {
+  const privateSecret = process.env.AUTH_SESSION_SECRET?.trim()
+  if (privateSecret && privateSecret.length >= 16) {
+    return privateSecret
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'AUTH_SESSION_SECRET must be set to a private secret (at least 16 characters) in production.',
+    )
+  }
+  return process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || 'campusresolve_dev_only_session_secret'
+}
+
 function getSecret(): string {
-  return (
-    process.env.AUTH_SESSION_SECRET ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    'campusresolve_internal_session_key_2026'
-  )
+  return getSessionSecret()
 }
 
 function sign(encodedPayload: string): string {

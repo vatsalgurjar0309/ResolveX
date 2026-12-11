@@ -1,40 +1,83 @@
 'use client'
 
 import { useEffect, useMemo, useState } from 'react'
-import { Bell, CheckCircle2, ClipboardList, Mic, Plus, Search, ShieldAlert } from 'lucide-react'
+import {
+  ArrowRight,
+  Bell,
+  Building2,
+  Check,
+  CheckCheck,
+  Droplets,
+  FileText,
+  Loader2,
+  MapPin,
+  MessageSquare,
+  Mic,
+  Search,
+  ShieldAlert,
+  Wifi,
+  Zap,
+} from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useCampus } from '@/lib/store'
-import { AiInsightsPanel } from '@/components/ai-insights-panel'
-import { AppShell, type NavItem } from '@/components/app-shell'
-import { Card, PageHeader, PriorityLabel, Stat, StatusBadge } from '@/components/cas-ui'
-import { CountUpNumber, LayeredCardStack, RevealBlock, TiltSurface } from '@/components/motion-primitives'
 import { SupabaseGate } from '@/components/supabase-gate'
-import { ComplaintTimeline } from '@/components/student/complaint-timeline'
-import { NewComplaintDialog } from '@/components/student/new-complaint-dialog'
+import { StudentShell, type StudentSection } from '@/components/student/student-shell'
+import { StudentReportFlow } from '@/components/student/student-report-flow'
+import { StudentComplaintDetails } from '@/components/student/student-complaint-details'
+import { VerifyCampusLocationDialog } from '@/components/student/verify-campus-location'
 import { VoiceAssistantDialog } from '@/components/student/voice-assistant-dialog'
+import type { Complaint, Status } from '@/lib/types'
 
-type StudentTab = 'overview' | 'notifications'
-type FilterMode = 'all' | 'active' | 'verify' | 'resolved'
+type ReportFilter = 'all' | 'open' | 'in_progress' | 'resolved'
+
+const TIMELINE_STAGES: ReadonlyArray<{ key: Status; label: string }> = [
+  { key: 'submitted', label: 'Submitted' },
+  { key: 'under_review', label: 'Under review' },
+  { key: 'assigned', label: 'Assigned' },
+  { key: 'in_progress', label: 'In progress' },
+  { key: 'resolved', label: 'Resolved' },
+]
+
+const STAGE_ORDER: Status[] = ['submitted', 'under_review', 'assigned', 'in_progress', 'resolved']
 
 function getGreetingPrefix() {
   const hour = new Date().getHours()
-  if (hour < 12) return 'Good Morning'
-  if (hour < 17) return 'Good Afternoon'
-  return 'Good Evening'
+  if (hour < 12) return 'Good morning'
+  if (hour < 17) return 'Good afternoon'
+  return 'Good evening'
+}
+
+function getCategoryIcon(department: string, category: string) {
+  const key = `${department} ${category}`.toLowerCase()
+  if (key.includes('wi-fi') || key.includes('wifi') || key.includes('it') || key.includes('network')) return Wifi
+  if (key.includes('electric') || key.includes('light') || key.includes('fan')) return Zap
+  if (key.includes('plumb') || key.includes('water')) return Droplets
+  if (key.includes('security') || key.includes('fire') || key.includes('safety')) return ShieldAlert
+  if (key.includes('hostel')) return Building2
+  return FileText
+}
+
+function getStatusPillClass(status: Status) {
+  if (status === 'resolved') return 'border-[#65D98B]/30 bg-[#65D98B]/15 text-[#65D98B]'
+  if (status === 'in_progress') return 'border-[#F2BA49]/30 bg-[#F2BA49]/15 text-[#F2BA49]'
+  return 'border-[#D5F64A]/30 bg-[#D5F64A]/12 text-[#D5F64A]'
 }
 
 export function StudentDashboard({
   initialOpenNew = false,
   initialOpenVoice = false,
+  initialTicketId,
 }: {
   initialOpenNew?: boolean
   initialOpenVoice?: boolean
+  initialTicketId?: string
 }) {
   const {
     complaints,
     notifications,
     currentUser,
     accounts,
+    loading,
     createComplaint,
     markNotificationRead,
     markAllNotificationsRead,
@@ -46,17 +89,31 @@ export function StudentDashboard({
     return complaints.filter((c) => c.studentId === activeStudent.id)
   }, [complaints, activeStudent])
 
-  const [greeting, setGreeting] = useState('Good Morning')
-  const [tab, setTab] = useState<StudentTab>('overview')
-  const [filter, setFilter] = useState<FilterMode>('all')
+  const [greeting, setGreeting] = useState('Good morning')
+  const [section, setSection] = useState<StudentSection>(() =>
+    initialOpenNew ? 'report' : initialTicketId ? 'details' : 'overview',
+  )
+  const [reportEmergency, setReportEmergency] = useState(false)
+  const [filter, setFilter] = useState<ReportFilter>('all')
   const [search, setSearch] = useState('')
-  const [selectedId, setSelectedId] = useState<string>('')
-  const [dialogOpen, setDialogOpen] = useState(initialOpenNew)
-  const [voiceOpen, setVoiceOpen] = useState(initialOpenVoice)
-  const [dialogEmergency, setDialogEmergency] = useState(false)
+  const [selectedId, setSelectedId] = useState<string>(initialTicketId ?? '')
+
+  const [voiceGateOpen, setVoiceGateOpen] = useState(initialOpenVoice)
+  const [voiceOpen, setVoiceOpen] = useState(false)
 
   useEffect(() => {
     setGreeting(getGreetingPrefix())
+  }, [])
+
+  useEffect(() => {
+    const onSelectTicket = (e: Event) => {
+      const id = (e as CustomEvent<{ id?: string }>).detail?.id
+      if (!id) return
+      setSelectedId(id)
+      setSection('details')
+    }
+    window.addEventListener('resolvex:select-ticket', onSelectTicket)
+    return () => window.removeEventListener('resolvex:select-ticket', onSelectTicket)
   }, [])
 
   useEffect(() => {
@@ -66,13 +123,34 @@ export function StudentDashboard({
     }
   }, [myComplaints, selectedId])
 
-  const selected = myComplaints.find((c) => c.id === selectedId) ?? myComplaints[0]
+  const selectedComplaint = myComplaints.find((c) => c.id === selectedId) ?? myComplaints[0]
 
-  const filtered = useMemo(() => {
+  const openComplaints = useMemo(
+    () => myComplaints.filter((c) => c.status !== 'resolved'),
+    [myComplaints],
+  )
+  const openOnlyCount = myComplaints.filter(
+    (c) => c.status !== 'in_progress' && c.status !== 'resolved',
+  ).length
+  const inProgressCount = myComplaints.filter((c) => c.status === 'in_progress').length
+  const resolvedCount = myComplaints.filter((c) => c.status === 'resolved').length
+
+  const resolvedWithHours = useMemo(
+    () => myComplaints.filter((c) => typeof c.resolutionHours === 'number'),
+    [myComplaints],
+  )
+  const avgResolutionHours = useMemo(() => {
+    if (resolvedWithHours.length === 0) return null
+    return Math.round(
+      resolvedWithHours.reduce((s, c) => s + (c.resolutionHours ?? 0), 0) / resolvedWithHours.length,
+    )
+  }, [resolvedWithHours])
+
+  const filteredReports = useMemo(() => {
     return myComplaints.filter((c) => {
-      if (filter === 'active' && c.status === 'resolved') return false
+      if (filter === 'open' && (c.status === 'resolved' || c.status === 'in_progress')) return false
+      if (filter === 'in_progress' && c.status !== 'in_progress') return false
       if (filter === 'resolved' && c.status !== 'resolved') return false
-      if (filter === 'verify' && !(c.status === 'resolved' && c.verificationStatus === 'pending')) return false
       if (search.trim()) {
         const q = search.toLowerCase()
         return (
@@ -86,512 +164,566 @@ export function StudentDashboard({
     })
   }, [myComplaints, filter, search])
 
-  const activeCount = myComplaints.filter((c) => c.status !== 'resolved').length
-  const resolvedCount = myComplaints.filter((c) => c.status === 'resolved').length
-  const pendingVerificationCount = myComplaints.filter(
-    (c) => c.status === 'resolved' && c.verificationStatus === 'pending',
-  ).length
-
-  const resolvedWithHoursCount = useMemo(
-    () => myComplaints.filter((c) => typeof c.resolutionHours === 'number').length,
-    [myComplaints],
-  )
-
-  const avgResolutionHours = useMemo(() => {
-    const resolvedWithHours = myComplaints.filter((c) => typeof c.resolutionHours === 'number')
-    if (resolvedWithHours.length === 0) return 0
-    return Math.round(
-      resolvedWithHours.reduce((s, c) => s + (c.resolutionHours ?? 0), 0) / resolvedWithHours.length,
-    )
-  }, [myComplaints])
-
-  const campusHealthScore = useMemo(() => {
-    if (complaints.length === 0) return 100
-    const escalated = complaints.filter((c) => c.escalationTier > 0 && c.status !== 'resolved').length
-    const criticalOpen = complaints.filter((c) => c.priority === 'critical' && c.status !== 'resolved').length
-    return Math.max(48, Math.min(99, 98 - escalated * 5 - criticalOpen * 3))
-  }, [complaints])
-
-  const campusHealthLabel =
-    complaints.length === 0
-      ? 'Ready'
-      : campusHealthScore >= 85
-        ? 'Excellent'
-        : campusHealthScore >= 70
-          ? 'Stable'
-          : 'Active Response'
-
   const studentNotifications = notifications.filter(
     (n) => n.recipientRole === 'student' || (activeStudent && n.recipientId === activeStudent.id),
   )
-  const unreadNotifs = studentNotifications.filter((n) => !n.read).length
-
-  const navItems: NavItem[] = [
-    { id: 'overview', label: 'Overview', icon: ClipboardList, badge: activeCount },
-    { id: 'notifications', label: 'Updates', icon: Bell, badge: unreadNotifs },
-  ]
-
-  function openNewComplaint(emergency: boolean) {
-    setDialogEmergency(emergency)
-    setDialogOpen(true)
-  }
-
-  function handleSelectIssue(id: string) {
-    setSelectedId(id)
-    setTab('overview')
-    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-      document.getElementById('active-issue-hero')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    }
-  }
+  const unreadCount = studentNotifications.filter((n) => !n.read).length
 
   const firstName = activeStudent?.name.split(' ')[0] ?? 'Student'
 
-  return (
-    <AppShell
-      role="student"
-      navItems={navItems}
-      activeTab={tab}
-      onTabChange={(id) => setTab(id as StudentTab)}
-      onSelectComplaint={handleSelectIssue}
-      mobilePrimaryAction={
-        <div className="flex w-full items-center gap-2">
-          <button
-            type="button"
-            onClick={() => openNewComplaint(true)}
-            className="inline-flex h-11 flex-1 items-center justify-center gap-1 rounded-xl bg-danger-soft px-2.5 text-[11px] font-semibold text-danger transition-colors active:scale-[0.98]"
-          >
-            <ShieldAlert className="size-3.5" aria-hidden />
-            SOS
-          </button>
-          <button
-            type="button"
-            onClick={() => setVoiceOpen(true)}
-            className="inline-flex h-11 flex-[1.6] items-center justify-center gap-1.5 rounded-xl bg-primary px-3 text-xs font-semibold text-primary-foreground shadow-sm transition-colors active:scale-[0.98]"
-          >
-            <Mic className="size-4 text-[#f2be9a]" aria-hidden />
-            Talk To Resolvex
-          </button>
-          <button
-            type="button"
-            onClick={() => openNewComplaint(false)}
-            className="inline-flex h-11 flex-1 items-center justify-center gap-1 rounded-xl bg-surface px-2.5 text-[11px] font-semibold text-foreground transition-colors active:scale-[0.98]"
-          >
-            <Plus className="size-3.5" aria-hidden />
-            Form
-          </button>
-        </div>
-      }
-    >
-      <SupabaseGate>
-        <div className="flex flex-col gap-14">
-          {/* Editorial Hero Area */}
-          <PageHeader
-            eyebrow={`Student Portal · ${activeStudent?.rollNo ?? 'Acropolis'}`}
-            title={`${greeting}, ${firstName}`}
-            description="Follow your active issue in real time, review automated AI routing intelligence, and verify completed fixes."
-            action={
-              <div className="hidden items-center gap-3 lg:flex">
-                <button
-                  type="button"
-                  onClick={() => openNewComplaint(true)}
-                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-danger-soft px-4 text-xs font-semibold text-danger transition-colors hover:bg-danger hover:text-white"
-                >
-                  <ShieldAlert className="size-4" aria-hidden />
-                  Emergency Report
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVoiceOpen(true)}
-                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-accent-soft px-5 text-xs font-semibold text-copper transition-colors hover:bg-copper hover:text-white"
-                >
-                  <Mic className="size-4" aria-hidden />
-                  Talk To Resolvex
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openNewComplaint(false)}
-                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-primary px-5 text-xs font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
-                >
-                  <Plus className="size-4" aria-hidden />
-                  Report an Issue
-                </button>
-              </div>
-            }
-          />
+  function openReportFlow(emergency = false) {
+    setReportEmergency(emergency)
+    setSection('report')
+  }
 
-          {/* 4 Spacious Hero Metrics (zero card boxes) */}
-          <div className="grid grid-cols-2 gap-x-8 gap-y-8 border-y border-border/40 py-8 lg:grid-cols-4 lg:divide-x lg:divide-border/40">
-            <Stat
-              label="Active Issues"
-              value={<CountUpNumber value={activeCount} />}
-              hint="Tracked across 5 live stages"
-            />
-            <div className="lg:pl-8">
-              <Stat
-                label="Resolved Issues"
-                value={<CountUpNumber value={resolvedCount} />}
-                tone="success"
-                hint={pendingVerificationCount > 0 ? `${pendingVerificationCount} awaiting confirmation` : 'All verified'}
-              />
-            </div>
-            <div className="lg:pl-8">
-              <Stat
-                label="Average Resolution Time"
-                value={resolvedWithHoursCount > 0 ? <CountUpNumber value={avgResolutionHours} suffix="h" /> : '—'}
-                tone="copper"
-                hint={resolvedWithHoursCount > 0 ? 'Campus SLA benchmark: 24h' : 'Calculated upon resolution'}
-              />
-            </div>
-            <div className="lg:pl-8">
-              <Stat
-                label="Campus Health Status"
-                value={<CountUpNumber value={campusHealthScore} suffix="/100" />}
-                tone={campusHealthScore >= 85 ? 'success' : 'copper'}
-                hint={`Operational status: ${campusHealthLabel}`}
-              />
+  function openComplaintDetails(id: string) {
+    setSelectedId(id)
+    setSection('details')
+  }
+
+  const pageTitle =
+    section === 'overview'
+      ? 'Overview'
+      : section === 'reports'
+        ? 'My reports'
+        : section === 'updates'
+          ? 'Updates'
+          : section === 'report'
+            ? 'Report an issue'
+            : 'Complaint details'
+
+  const renderActiveComplaintCard = (c: Complaint) => {
+    const CatIcon = getCategoryIcon(c.department, c.category)
+    const currentIdx = Math.max(0, STAGE_ORDER.indexOf(c.status))
+    const fillPct = (currentIdx / (TIMELINE_STAGES.length - 1)) * 100
+    const latestRemark = c.remarks[c.remarks.length - 1]
+    const latestStage = [...c.timeline].reverse().find((s) => s.done)
+
+    return (
+      <button
+        key={c.id}
+        type="button"
+        onClick={() => openComplaintDetails(c.id)}
+        className="group w-full rounded-2xl border border-[#303C32] bg-[#19211C] p-5 text-left transition-colors duration-150 hover:border-[#D5F64A]/55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D5F64A]"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3.5">
+            <span className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-[#303C32] bg-[#111714] text-[#D5F64A]">
+              <CatIcon className="size-4" aria-hidden />
+            </span>
+            <div>
+              <h3 className="text-base font-bold text-[#F5F5ED] transition-colors group-hover:text-[#D5F64A]">
+                {c.title}
+              </h3>
+              <p className="mt-0.5 text-xs text-[#A3ACA5]">
+                <span className="font-mono text-[#F5F5ED]/90">#{c.id}</span> · Assigned to{' '}
+                {c.owner || c.department} · {c.location}
+              </p>
             </div>
           </div>
 
-          {pendingVerificationCount > 0 && tab === 'overview' && (
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-success-soft/55 px-6 py-4">
-              <div className="flex items-center gap-3 text-sm">
-                <CheckCircle2 className="size-5 text-success" aria-hidden />
-                <span>
-                  <strong>{pendingVerificationCount}</strong> resolved issue awaits your confirmation &amp; staff rating.
-                </span>
+          <span className={cn('rounded-full border px-2.5 py-0.5 text-[11px] font-semibold capitalize', getStatusPillClass(c.status))}>
+            {c.status.replace('_', ' ')}
+          </span>
+        </div>
+
+        {/* 5-Stage Progress Bar */}
+        <div className="mt-5">
+          <div className="hidden sm:block">
+            <div className="relative mx-7 h-[2px] bg-[#303C32]">
+              <div
+                className="h-full bg-[#65D98B] transition-all duration-500"
+                style={{ width: `${fillPct}%` }}
+              />
+            </div>
+            <div className="-mt-[11px] grid grid-cols-5 gap-2 text-center">
+              {TIMELINE_STAGES.map((st, idx) => {
+                const done = idx < currentIdx || (c.status === 'resolved' && idx === currentIdx)
+                const active = idx === currentIdx && c.status !== 'resolved'
+                return (
+                  <div key={st.key} className="flex flex-col items-center gap-1.5">
+                    <span
+                      className={cn(
+                        'flex size-5 items-center justify-center rounded-full border text-[10px] font-bold',
+                        done
+                          ? 'border-[#65D98B] bg-[#65D98B] text-[#111714]'
+                          : active
+                            ? 'border-[#D5F64A] bg-[#19211C] text-[#D5F64A] ring-4 ring-[#D5F64A]/20'
+                            : 'border-[#303C32] bg-[#111714] text-[#A3ACA5]',
+                      )}
+                    >
+                      {done ? <Check className="size-3" strokeWidth={3} aria-hidden /> : ''}
+                    </span>
+                    <span className={cn('text-[11px]', done || active ? 'font-medium text-[#F5F5ED]' : 'text-[#A3ACA5]')}>
+                      {st.label}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between text-xs text-[#A3ACA5] sm:hidden">
+            <span>Stage: {TIMELINE_STAGES[currentIdx]?.label}</span>
+            <span className="font-mono text-[#D5F64A]">{Math.round(fillPct)}%</span>
+          </div>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#303C32]/70 pt-3 text-xs text-[#A3ACA5]">
+          <span className="truncate">
+            Latest: <span className="text-[#F5F5ED]">{latestRemark?.text || latestStage?.label || 'Ticket assigned'}</span>
+          </span>
+          <span className="shrink-0 font-mono text-[11px]">ETA: {c.estimatedResolutionText}</span>
+        </div>
+      </button>
+    )
+  }
+
+  return (
+    <StudentShell
+      activeSection={section}
+      pageTitle={pageTitle}
+      openCount={openComplaints.length}
+      unreadCount={unreadCount}
+      onNavigate={(target) => setSection(target)}
+      onEmergencyReport={() => openReportFlow(true)}
+      onSelectTicket={openComplaintDetails}
+    >
+      <SupabaseGate>
+        {/* OVERVIEW */}
+        {section === 'overview' && (
+          <div className="flex flex-col gap-7 animate-in fade-in duration-200">
+            {/* Greeting + Primary Actions */}
+            <section className="flex flex-col gap-5">
+              <div>
+                <h2 className="text-[1.85rem] font-bold tracking-[-0.03em] text-[#F5F5ED] sm:text-[2.25rem]">
+                  {greeting}, {firstName}.
+                </h2>
+                <p className="mt-1 text-sm text-[#A3ACA5] sm:text-base">
+                  Report issues, track progress, and get updates.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => openReportFlow(false)}
+                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-[#D5F64A] px-5 text-sm font-semibold text-[#111714] transition-opacity duration-150 hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D5F64A]"
+                >
+                  Report an issue
+                  <ArrowRight className="size-4" aria-hidden />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVoiceGateOpen(true)}
+                  className="inline-flex h-11 items-center gap-2 rounded-xl border border-[#303C32] bg-[#19211C] px-5 text-sm font-medium text-[#F5F5ED] transition-colors duration-150 hover:border-[#D5F64A]/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D5F64A]"
+                >
+                  <Mic className="size-4 text-[#D5F64A]" aria-hidden />
+                  Talk to ResolveX
+                </button>
+              </div>
+            </section>
+
+            {/* Compact Single Statistics Row */}
+            <section
+              aria-label="Complaint summary statistics"
+              className="grid grid-cols-1 divide-y divide-[#303C32] rounded-2xl border border-[#303C32] bg-[#19211C] sm:grid-cols-3 sm:divide-x sm:divide-y-0"
+            >
+              <div className="flex items-center justify-between px-5 py-4 sm:block">
+                <p className="text-xs font-medium text-[#A3ACA5]">Open</p>
+                <div className="mt-1 flex items-center gap-2">
+                  <span className="text-3xl font-bold tracking-tight text-[#F5F5ED] tabular-nums">
+                    {openOnlyCount}
+                  </span>
+                  <span className="size-2 rounded-full bg-[#A3ACA5]" aria-hidden />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between px-5 py-4 sm:block">
+                <p className="text-xs font-medium text-[#A3ACA5]">In progress</p>
+                <div className="mt-1 flex items-center gap-2">
+                  <span className="text-3xl font-bold tracking-tight text-[#F5F5ED] tabular-nums">
+                    {inProgressCount}
+                  </span>
+                  <span className="size-2 rounded-full bg-[#D5F64A]" aria-hidden />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between px-5 py-4 sm:block">
+                <p className="text-xs font-medium text-[#A3ACA5]">Resolved</p>
+                <div className="mt-1 flex items-center gap-2">
+                  <span className="text-3xl font-bold tracking-tight text-[#F5F5ED] tabular-nums">
+                    {resolvedCount}
+                  </span>
+                  <span className="size-2 rounded-full bg-[#65D98B]" aria-hidden />
+                </div>
+              </div>
+            </section>
+
+            {avgResolutionHours !== null && (
+              <p className="text-xs text-[#A3ACA5]">
+                Average resolution time across your completed reports:{' '}
+                <span className="font-mono font-semibold text-[#F5F5ED]">{avgResolutionHours}h</span>
+              </p>
+            )}
+
+            {/* Active Complaints */}
+            <section className="flex flex-col gap-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-lg font-bold tracking-tight text-[#F5F5ED]">
+                  Your open reports
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setSection('reports')}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#D5F64A] hover:underline"
+                >
+                  View all
+                  <ArrowRight className="size-3.5" aria-hidden />
+                </button>
+              </div>
+
+              {loading ? (
+                <div className="flex items-center gap-3 rounded-2xl border border-[#303C32] bg-[#19211C] p-6 text-sm text-[#A3ACA5]">
+                  <Loader2 className="size-4 animate-spin text-[#D5F64A]" aria-hidden />
+                  Loading your reports…
+                </div>
+              ) : openComplaints.length === 0 ? (
+                <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-[#303C32] bg-[#19211C] p-6 sm:flex-row sm:items-center">
+                  <div>
+                    <p className="text-sm font-semibold text-[#F5F5ED]">No open reports right now</p>
+                    <p className="mt-1 text-xs text-[#A3ACA5]">
+                      Spot an issue on campus? Submit a report with location verification in seconds.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openReportFlow(false)}
+                    className="inline-flex h-10 shrink-0 items-center gap-2 rounded-xl bg-[#D5F64A] px-4 text-xs font-semibold text-[#111714]"
+                  >
+                    Report an issue
+                    <ArrowRight className="size-3.5" aria-hidden />
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-3.5">
+                  {openComplaints.slice(0, 4).map(renderActiveComplaintCard)}
+                </div>
+              )}
+            </section>
+
+            {/* Recent Updates */}
+            <section className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-lg font-bold tracking-tight text-[#F5F5ED]">Recent updates</h3>
+                {studentNotifications.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSection('updates')}
+                    className="text-xs font-semibold text-[#D5F64A] hover:underline"
+                  >
+                    All updates
+                  </button>
+                )}
+              </div>
+
+              <div className="overflow-hidden rounded-2xl border border-[#303C32] bg-[#19211C]">
+                {studentNotifications.length === 0 ? (
+                  <p className="px-5 py-6 text-xs text-[#A3ACA5]">No updates recorded yet.</p>
+                ) : (
+                  <ul className="divide-y divide-[#303C32]/70">
+                    {studentNotifications.slice(0, 5).map((n) => (
+                      <li key={n.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void markNotificationRead(n.id)
+                            if (n.complaintId) openComplaintDetails(n.complaintId)
+                          }}
+                          className="flex w-full items-center justify-between gap-4 px-5 py-3.5 text-left transition-colors hover:bg-[#111714]"
+                        >
+                          <div className="flex min-w-0 items-center gap-3">
+                            <span
+                              className={cn(
+                                'size-2 shrink-0 rounded-full',
+                                n.read ? 'bg-[#303C32]' : 'bg-[#D5F64A]',
+                              )}
+                            />
+                            <div className="min-w-0">
+                              <p className="truncate text-xs font-medium text-[#F5F5ED] sm:text-sm">
+                                {n.complaintId && (
+                                  <span className="mr-1.5 font-mono text-xs text-[#D5F64A]">
+                                    #{n.complaintId}
+                                  </span>
+                                )}
+                                {n.message}
+                              </p>
+                            </div>
+                          </div>
+                          <span className="shrink-0 font-mono text-[11px] text-[#A3ACA5]">
+                            {n.createdAt}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* MY REPORTS */}
+        {section === 'reports' && (
+          <div className="flex flex-col gap-5 animate-in fade-in duration-200">
+            <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+              <div>
+                <h2 className="text-2xl font-bold tracking-tight text-[#F5F5ED]">My reports</h2>
+                <p className="mt-0.5 text-xs text-[#A3ACA5]">
+                  {myComplaints.length} total report{myComplaints.length === 1 ? '' : 's'} submitted from your account
+                </p>
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  const verifyIssue = myComplaints.find(
-                    (c) => c.status === 'resolved' && c.verificationStatus === 'pending',
-                  )
-                  if (verifyIssue) handleSelectIssue(verifyIssue.id)
-                  setFilter('verify')
-                }}
-                className="rounded-xl bg-success px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-success/90"
+                onClick={() => openReportFlow(false)}
+                className="inline-flex h-10 items-center gap-2 self-start rounded-xl bg-[#D5F64A] px-4 text-xs font-semibold text-[#111714]"
               >
-                Confirm Fix
+                Report an issue
+                <ArrowRight className="size-3.5" aria-hidden />
               </button>
             </div>
-          )}
 
-          {tab === 'notifications' ? (
-            <Card className="overflow-hidden">
-              <div className="flex flex-wrap items-center justify-between gap-4 px-8 py-6">
-                <div>
-                  <h2 className="font-serif text-2xl font-semibold">Live Status Updates</h2>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Assignment, progress, info requests, and resolution alerts.
-                  </p>
+            {/* Filter Tabs + Search */}
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+              <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Filter reports">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'open', label: 'Open' },
+                    { id: 'in_progress', label: 'In progress' },
+                    { id: 'resolved', label: 'Resolved' },
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === t.id}
+                    onClick={() => setFilter(t.id)}
+                    className={cn(
+                      'rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition-colors',
+                      filter === t.id
+                        ? 'border-[#D5F64A] bg-[#D5F64A] text-[#111714]'
+                        : 'border-[#303C32] bg-[#19211C] text-[#A3ACA5] hover:text-[#F5F5ED]',
+                    )}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative w-full sm:w-64">
+                <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-[#A3ACA5]" aria-hidden />
+                <input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search ID, title, location..."
+                  aria-label="Search reports"
+                  className="h-9 w-full rounded-xl border border-[#303C32] bg-[#101713] pr-3 pl-9 text-xs text-[#F5F5ED] placeholder:text-[#A3ACA5] outline-none focus:border-[#D5F64A]"
+                />
+              </div>
+            </div>
+
+            {loading ? (
+              <div className="flex items-center gap-3 rounded-2xl border border-[#303C32] bg-[#19211C] p-6 text-sm text-[#A3ACA5]">
+                <Loader2 className="size-4 animate-spin text-[#D5F64A]" aria-hidden />
+                Loading reports…
+              </div>
+            ) : filteredReports.length === 0 ? (
+              <div className="rounded-2xl border border-[#303C32] bg-[#19211C] p-8 text-center">
+                <p className="text-sm font-semibold text-[#F5F5ED]">No matching reports</p>
+                <p className="mt-1 text-xs text-[#A3ACA5]">
+                  Try another filter or submit a new campus report.
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* Desktop Table */}
+                <div className="hidden overflow-hidden rounded-2xl border border-[#303C32] bg-[#19211C] md:block">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[#303C32] bg-[#0A100D]/60 text-[11px] font-semibold text-[#A3ACA5] uppercase">
+                      <tr>
+                        <th className="px-4 py-3">Ticket ID</th>
+                        <th className="px-4 py-3">Issue title</th>
+                        <th className="px-4 py-3">Location</th>
+                        <th className="px-4 py-3">Department</th>
+                        <th className="px-4 py-3">Priority</th>
+                        <th className="px-4 py-3">Status</th>
+                        <th className="px-4 py-3">Last updated</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#303C32]/70">
+                      {filteredReports.map((c) => (
+                        <tr
+                          key={c.id}
+                          onClick={() => openComplaintDetails(c.id)}
+                          className="cursor-pointer transition-colors hover:bg-[#111714]"
+                        >
+                          <td className="px-4 py-3.5 font-mono font-semibold text-[#D5F64A]">#{c.id}</td>
+                          <td className="max-w-[240px] truncate px-4 py-3.5 font-semibold text-[#F5F5ED]">
+                            {c.title}
+                          </td>
+                          <td className="px-4 py-3.5 text-[#A3ACA5]">
+                            <span className="inline-flex items-center gap-1">
+                              <MapPin className="size-3 shrink-0" aria-hidden />
+                              {c.location}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3.5 text-[#F5F5ED]">{c.department}</td>
+                          <td className="px-4 py-3.5 capitalize text-[#F2BA49]">{c.priority}</td>
+                          <td className="px-4 py-3.5">
+                            <span className={cn('rounded-full border px-2.5 py-0.5 text-[10px] font-semibold capitalize', getStatusPillClass(c.status))}>
+                              {c.status.replace('_', ' ')}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-[11px] text-[#A3ACA5]">
+                            {c.remarks[c.remarks.length - 1]?.createdAt ?? c.createdAt}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
+
+                {/* Mobile Compact Cards */}
+                <div className="flex flex-col gap-3 md:hidden">
+                  {filteredReports.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => openComplaintDetails(c.id)}
+                      className="rounded-2xl border border-[#303C32] bg-[#19211C] p-4 text-left"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-semibold text-[#D5F64A]">#{c.id}</span>
+                        <span className={cn('rounded-full border px-2 py-0.5 text-[10px] font-semibold capitalize', getStatusPillClass(c.status))}>
+                          {c.status.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-sm font-bold text-[#F5F5ED]">{c.title}</p>
+                      <p className="mt-1 text-xs text-[#A3ACA5]">
+                        {c.department} · {c.location}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* UPDATES */}
+        {section === 'updates' && (
+          <div className="flex flex-col gap-5 animate-in fade-in duration-200">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-2xl font-bold tracking-tight text-[#F5F5ED]">Updates</h2>
+                <p className="mt-0.5 text-xs text-[#A3ACA5]">
+                  Status transitions, department assignments, and verification alerts
+                </p>
+              </div>
+              {unreadCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => markAllNotificationsRead('student')}
-                  className="rounded-xl bg-surface px-4 py-2 text-xs font-semibold transition-colors hover:bg-surface/80"
+                  onClick={() => void markAllNotificationsRead('student')}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#303C32] bg-[#19211C] px-3.5 text-xs font-semibold text-[#D5F64A] hover:border-[#D5F64A]"
                 >
+                  <CheckCheck className="size-3.5" aria-hidden />
                   Mark all read
                 </button>
-              </div>
-              <ul className="divide-y divide-border/35">
-                {studentNotifications.length === 0 ? (
-                  <li className="px-8 py-16 text-center text-sm text-muted-foreground">No updates yet.</li>
-                ) : (
-                  studentNotifications.map((n) => (
-                    <li
-                      key={n.id}
-                      className={cn(
-                        'flex flex-col justify-between gap-4 px-8 py-5 transition-colors sm:flex-row sm:items-center',
-                        !n.read && 'bg-accent-soft/35',
-                      )}
-                    >
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-center gap-2">
-                          {!n.read && <span className="size-2 rounded-full bg-copper" aria-hidden />}
-                          <span className="text-sm font-semibold">{n.title}</span>
-                          <span className="text-xs text-muted-foreground">· {n.createdAt}</span>
-                        </div>
-                        <p className="text-xs leading-relaxed text-muted-foreground">{n.message}</p>
-                      </div>
+              )}
+            </div>
+
+            <div className="overflow-hidden rounded-2xl border border-[#303C32] bg-[#19211C]">
+              {studentNotifications.length === 0 ? (
+                <div className="flex flex-col items-center justify-center py-12 text-center">
+                  <Bell className="size-7 text-[#A3ACA5]" aria-hidden />
+                  <p className="mt-2 text-sm font-semibold text-[#F5F5ED]">No notifications yet</p>
+                  <p className="mt-1 text-xs text-[#A3ACA5]">
+                    Updates on your submitted reports will appear here.
+                  </p>
+                </div>
+              ) : (
+                <ul className="divide-y divide-[#303C32]/70">
+                  {studentNotifications.map((n) => (
+                    <li key={n.id}>
                       <button
                         type="button"
                         onClick={() => {
-                          markNotificationRead(n.id)
-                          handleSelectIssue(n.complaintId)
+                          void markNotificationRead(n.id)
+                          if (n.complaintId) openComplaintDetails(n.complaintId)
                         }}
-                        className="shrink-0 self-start rounded-xl bg-surface px-4 py-2 text-xs font-semibold transition-colors hover:bg-surface/80 sm:self-auto"
+                        className={cn(
+                          'flex w-full items-start justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-[#111714]',
+                          !n.read && 'bg-[#D5F64A]/[0.04]',
+                        )}
                       >
-                        Open {n.complaintId}
+                        <div className="flex items-start gap-3">
+                          <span
+                            className={cn(
+                              'mt-1.5 size-2 shrink-0 rounded-full',
+                              n.read ? 'bg-[#303C32]' : 'bg-[#D5F64A]',
+                            )}
+                          />
+                          <div>
+                            <p className="text-sm font-semibold text-[#F5F5ED]">{n.title}</p>
+                            <p className="mt-0.5 text-xs text-[#A3ACA5]">{n.message}</p>
+                          </div>
+                        </div>
+                        <span className="shrink-0 font-mono text-[11px] text-[#A3ACA5]">
+                          {n.createdAt}
+                        </span>
                       </button>
                     </li>
-                  ))
-                )}
-              </ul>
-            </Card>
-          ) : (
-            <>
-              {/* PRIMARY FOCUS: Current Active Issue Visual Hero */}
-              {myComplaints.length === 0 ? (
-                <Card className="p-9 text-center sm:p-12">
-                  <p className="text-[11px] font-semibold tracking-[0.16em] text-copper uppercase">
-                    ResolveX Campus Intake Ready
-                  </p>
-                  <h2 className="mt-2 font-serif text-2xl font-semibold tracking-tight sm:text-3xl">
-                    No active complaints logged yet
-                  </h2>
-                  <p className="mx-auto mt-2.5 max-w-md text-xs leading-relaxed text-muted-foreground sm:text-sm">
-                    Speak naturally in English, Hindi, or Hinglish using Talk To ResolveX or submit a written complaint
-                    with optional photo evidence.
-                  </p>
-                  <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setVoiceOpen(true)}
-                      className="inline-flex h-11 items-center gap-2 rounded-xl bg-accent-soft px-5 text-xs font-semibold text-copper transition-colors hover:bg-copper hover:text-white"
-                    >
-                      <Mic className="size-4" aria-hidden />
-                      Talk To ResolveX
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openNewComplaint(false)}
-                      className="inline-flex h-11 items-center gap-2 rounded-xl bg-primary px-5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary/90"
-                    >
-                      <Plus className="size-4" aria-hidden />
-                      Report an Issue
-                    </button>
-                  </div>
-                </Card>
-              ) : null}
-
-              {selected && (
-                <section id="active-issue-hero" aria-label="Current active issue" className="scroll-mt-24">
-                  <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-[11px] font-semibold tracking-[0.16em] text-copper uppercase">
-                      Primary Focus · Current Active Issue
-                    </p>
-                    <span className="text-xs text-muted-foreground">
-                      Updated {selected.timeline.findLast?.((t) => t.done)?.at ?? selected.createdAt}
-                    </span>
-                  </div>
-
-                  <LayeredCardStack>
-                    <TiltSurface intensity={1.3}>
-                      <Card className="p-7 sm:p-10">
-                        <ComplaintTimeline complaint={selected} />
-                      </Card>
-                    </TiltSurface>
-                  </LayeredCardStack>
-                </section>
+                  ))}
+                </ul>
               )}
+            </div>
+          </div>
+        )}
 
-              {/* SECONDARY FOCUS 1: AI Resolution Insights */}
-              {selected && (
-                <RevealBlock>
-                  <section aria-label="AI Resolution Insights" className="flex flex-col gap-4">
-                    <p className="text-[11px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">
-                      Intelligence Brief · AI Resolution Insights
-                    </p>
-                    {(() => {
-                      const activeQueue = myComplaints.filter((c) => c.status !== 'resolved')
-                      const queueIdx = activeQueue.findIndex((c) => c.id === selected.id)
-                      const queuePositionLabel =
-                        selected.status === 'resolved'
-                          ? 'Completed'
-                          : queueIdx >= 0
-                            ? `${queueIdx + 1} of ${activeQueue.length}`
-                            : `1 of ${Math.max(1, activeQueue.length)}`
+        {/* 3-STEP COMPLAINT REPORTING WORKSPACE */}
+        {section === 'report' && (
+          <StudentReportFlow
+            initialEmergency={reportEmergency}
+            existingComplaints={myComplaints}
+            onCancel={() => setSection('overview')}
+            onSubmitComplaint={async (payload) => {
+              const id = await createComplaint(payload)
+              if (id) setSelectedId(id)
+              return id
+            }}
+            onViewComplaint={(id) => openComplaintDetails(id)}
+          />
+        )}
 
-                      const statusTextMap = {
-                        submitted: 'Complaint Logged · Queued for Triage',
-                        under_review: 'Under Department Review',
-                        assigned: 'Technician Assigned',
-                        in_progress: 'Technician En Route / In Progress',
-                        resolved:
-                          selected.verificationStatus === 'confirmed'
-                            ? 'Verified & Closed'
-                            : 'Resolved · Awaiting Confirmation',
-                      } as const
+        {/* COMPLAINT DETAILS */}
+        {section === 'details' && selectedComplaint && (
+          <StudentComplaintDetails
+            complaint={selectedComplaint}
+            onBack={() => setSection('reports')}
+          />
+        )}
 
-                      const confPct = Math.round((selected.aiConfidence ?? 0.92) * 100)
-                      const riskLabel =
-                        selected.priority === 'critical'
-                          ? 'Critical'
-                          : selected.priority === 'high'
-                            ? 'High'
-                            : selected.priority === 'medium'
-                              ? 'Medium'
-                              : 'Low'
-
-                      return (
-                        <AiInsightsPanel
-                          eyebrow="AI Resolution Insights"
-                          headline={selected.aiSummary || `High likelihood of ${selected.category.toLowerCase()}`}
-                          subtext={selected.aiReasoning}
-                          confidencePct={confPct}
-                          observations={
-                            selected.selfHelp.length > 0 && selected.status !== 'resolved'
-                              ? selected.selfHelp.map((tip) => `Recommended precaution: ${tip}`)
-                              : undefined
-                          }
-                          metrics={[
-                            {
-                              label: 'AI Confidence Score',
-                              value: `${confPct}% (${confPct >= 88 ? 'High' : 'Moderate'})`,
-                              tone: 'success',
-                            },
-                            {
-                              label: 'Resolution Prediction',
-                              value: selected.estimatedResolutionText,
-                              tone: 'copper',
-                            },
-                            {
-                              label: 'Risk Assessment',
-                              value: `${riskLabel} Risk`,
-                              tone:
-                                selected.priority === 'critical' || selected.priority === 'high'
-                                  ? 'danger'
-                                  : 'default',
-                            },
-                            {
-                              label: 'Similar Incidents',
-                              value: `${selected.similarReportsCount ?? 0} related incidents`,
-                            },
-                            {
-                              label: 'Current Queue Position',
-                              value: queuePositionLabel,
-                            },
-                            {
-                              label: 'Current Stage',
-                              value: statusTextMap[selected.status],
-                            },
-                          ]}
-                        />
-                      )
-                    })()}
-                  </section>
-                </RevealBlock>
-              )}
-
-              {/* SECONDARY FOCUS 2: Recent Complaints */}
-              <RevealBlock delayMs={80}>
-                <section aria-label="Recent complaints" className="flex flex-col gap-5">
-                  <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-                    <div>
-                      <h2 className="font-serif text-2xl font-semibold tracking-tight sm:text-3xl">
-                        Recent Complaints
-                      </h2>
-                      <p className="mt-1 text-xs text-muted-foreground sm:text-sm">
-                        Select any record below to bring its live timeline into focus above.
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-3">
-                      <div role="tablist" aria-label="Filter complaints" className="flex rounded-xl bg-surface p-1">
-                        {(
-                          [
-                            { id: 'all', label: 'All' },
-                            { id: 'active', label: 'Active' },
-                            { id: 'verify', label: 'Confirm Fix' },
-                            { id: 'resolved', label: 'Resolved' },
-                          ] as const
-                        ).map((f) => (
-                          <button
-                            key={f.id}
-                            type="button"
-                            role="tab"
-                            aria-selected={filter === f.id}
-                            onClick={() => setFilter(f.id)}
-                            className={cn(
-                              'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors',
-                              filter === f.id
-                                ? 'bg-card text-foreground shadow-sm'
-                                : 'text-muted-foreground hover:text-foreground',
-                            )}
-                          >
-                            {f.label}
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="relative">
-                        <Search
-                          className="pointer-events-none absolute top-1/2 left-3.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-                          aria-hidden
-                        />
-                        <input
-                          type="search"
-                          value={search}
-                          onChange={(e) => setSearch(e.target.value)}
-                          placeholder="Search issues..."
-                          className="h-9 w-full rounded-xl bg-card pr-3 pl-9 text-xs shadow-sm outline-none ring-1 ring-border/35 focus:ring-2 focus:ring-primary sm:w-52"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <Card className="overflow-hidden">
-                    {filtered.length === 0 ? (
-                      <div className="px-8 py-14 text-center text-sm text-muted-foreground">
-                        No complaints match your current filter.
-                      </div>
-                    ) : (
-                      <ul className="divide-y divide-border/35">
-                        {filtered.map((c) => {
-                          const isSelected = selected?.id === c.id
-                          return (
-                            <li key={c.id}>
-                              <button
-                                type="button"
-                                onClick={() => handleSelectIssue(c.id)}
-                                className={cn(
-                                  'flex w-full flex-col justify-between gap-4 px-6 py-5 text-left transition-all duration-200 hover:bg-surface/45 sm:flex-row sm:items-center sm:px-8 sm:py-6',
-                                  isSelected && 'bg-surface/70',
-                                )}
-                              >
-                                <div className="flex min-w-0 flex-col gap-1.5">
-                                  <div className="flex flex-wrap items-center gap-2.5">
-                                    <span className="font-mono text-xs font-semibold text-copper">{c.id}</span>
-                                    <PriorityLabel priority={c.priority} pill />
-                                    <span className="text-xs text-muted-foreground">{c.department}</span>
-                                    {c.infoRequested && (
-                                      <span className="rounded-full bg-warning-soft px-2.5 py-0.5 text-[11px] font-semibold text-warning">
-                                        Reply Requested
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="truncate text-sm font-semibold text-foreground sm:text-base">{c.title}</p>
-                                  <p className="text-xs text-muted-foreground">
-                                    {c.location} · Owner: {c.owner} · {c.createdAt}
-                                  </p>
-                                </div>
-                                <div className="flex shrink-0 items-center gap-3">
-                                  <StatusBadge status={c.status} />
-                                </div>
-                              </button>
-                            </li>
-                          )
-                        })}
-                      </ul>
-                    )}
-                  </Card>
-                </section>
-              </RevealBlock>
-            </>
-          )}
-        </div>
-
-        <NewComplaintDialog
-          open={dialogOpen}
-          initialEmergency={dialogEmergency}
-          onClose={() => setDialogOpen(false)}
-          onSwitchToVoice={() => setVoiceOpen(true)}
-          onSubmitComplaint={async (payload) => {
-            const newId = await createComplaint(payload)
-            if (newId) setSelectedId(newId)
-            setFilter('all')
-            setTab('overview')
-            setDialogOpen(false)
+        {/* Existing Voice Assistant Gate & Dialog (Preserved for "Talk to ResolveX" & /student?voice=1) */}
+        <VerifyCampusLocationDialog
+          open={voiceGateOpen}
+          targetLabel="Voice Assistant"
+          isEmergency={false}
+          onClose={() => setVoiceGateOpen(false)}
+          onVerified={() => {
+            setVoiceGateOpen(false)
+            setVoiceOpen(true)
           }}
         />
 
@@ -605,11 +737,10 @@ export function StudentDashboard({
           }}
           onCompletedTicket={(cid) => {
             setSelectedId(cid)
-            setFilter('all')
-            setTab('overview')
+            setSection('details')
           }}
         />
       </SupabaseGate>
-    </AppShell>
+    </StudentShell>
   )
 }

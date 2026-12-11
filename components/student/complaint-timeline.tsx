@@ -2,9 +2,12 @@
 
 import { useState } from 'react'
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Clock,
+  Loader2,
+  MapPin,
   MessageSquarePlus,
   RotateCcw,
   Send,
@@ -13,15 +16,26 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useCampus } from '@/lib/store'
+import {
+  ApiActionError,
+  isLocationErrorCode,
+  mapServerLocationCodeToState,
+  requestFreshBrowserLocation,
+  type LocationCheckState,
+} from '@/lib/campus-location'
 import { EscalationBadge, PriorityLabel, StatusBadge } from '@/components/cas-ui'
+import { LocationPermissionHelp, VerifyCampusLocation } from '@/components/student/verify-campus-location'
 import type { Complaint, ComplaintFeedback } from '@/lib/types'
 
 export function ComplaintTimeline({ complaint }: { complaint: Complaint }) {
   const { replyToInfoRequest, confirmComplaintResolved, reopenComplaint, submitComplaintFeedback } = useCampus()
 
   const [replyText, setReplyText] = useState('')
-  const [reopenOpen, setReopenOpen] = useState(false)
+  const [reopenStep, setReopenStep] = useState<'closed' | 'verify' | 'form'>('closed')
   const [reopenReason, setReopenReason] = useState('')
+  const [reopenBusy, setReopenBusy] = useState(false)
+  const [reopenError, setReopenError] = useState<string | null>(null)
+  const [reopenLocationState, setReopenLocationState] = useState<LocationCheckState>('idle')
 
   const [staffRating, setStaffRating] = useState(5)
   const [satisfaction, setSatisfaction] = useState<ComplaintFeedback['resolutionSatisfaction']>('Very Satisfied')
@@ -43,9 +57,40 @@ export function ComplaintTimeline({ complaint }: { complaint: Complaint }) {
 
   async function handleReopenSubmit(e: React.FormEvent) {
     e.preventDefault()
-    await reopenComplaint(complaint.id, reopenReason)
-    setReopenReason('')
-    setReopenOpen(false)
+    if (reopenBusy) return
+    const trimmedReason = reopenReason.trim()
+    if (trimmedReason.length < 3) {
+      setReopenError('Please describe what remains unresolved (at least 3 characters).')
+      return
+    }
+
+    setReopenBusy(true)
+    setReopenError(null)
+    setReopenLocationState('checking')
+
+    try {
+      const locResult = await requestFreshBrowserLocation()
+      if (!locResult.ok) {
+        setReopenLocationState(locResult.state)
+        setReopenError(locResult.error)
+        return
+      }
+
+      setReopenLocationState('on_campus')
+      await reopenComplaint(complaint.id, trimmedReason, locResult.sample)
+      setReopenReason('')
+      setReopenStep('closed')
+      setReopenLocationState('idle')
+    } catch (err) {
+      if (err instanceof ApiActionError && isLocationErrorCode(err.code)) {
+        setReopenLocationState(mapServerLocationCodeToState(err.code))
+      } else {
+        setReopenLocationState('service_error')
+      }
+      setReopenError(err instanceof Error ? err.message : 'Could not reopen complaint. Please retry.')
+    } finally {
+      setReopenBusy(false)
+    }
   }
 
   async function handleFeedbackSubmit(e: React.FormEvent) {
@@ -177,7 +222,7 @@ export function ComplaintTimeline({ complaint }: { complaint: Complaint }) {
             </div>
           </div>
 
-          {!reopenOpen ? (
+          {reopenStep === 'closed' ? (
             <div className="flex flex-wrap gap-3 pt-1">
               <button
                 type="button"
@@ -189,33 +234,84 @@ export function ComplaintTimeline({ complaint }: { complaint: Complaint }) {
               </button>
               <button
                 type="button"
-                onClick={() => setReopenOpen(true)}
+                onClick={() => {
+                  setReopenError(null)
+                  setReopenLocationState('idle')
+                  setReopenStep('verify')
+                }}
                 className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-card px-5 text-xs font-semibold text-danger shadow-sm transition-colors hover:bg-danger-soft"
               >
                 <RotateCcw className="size-3.5" aria-hidden />
                 Reopen Complaint
               </button>
             </div>
+          ) : reopenStep === 'verify' ? (
+            <VerifyCampusLocation
+              compact
+              actionLabel="reopen request"
+              onVerified={() => {
+                setReopenError(null)
+                setReopenLocationState('on_campus')
+                setReopenStep('form')
+              }}
+              onCancel={() => {
+                setReopenStep('closed')
+                setReopenError(null)
+                setReopenLocationState('idle')
+              }}
+            />
           ) : (
             <form onSubmit={handleReopenSubmit} className="flex flex-col gap-3">
+              <div className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">
+                <MapPin className="size-3.5 text-copper" aria-hidden />
+                <span>On-campus location verified. Confirming will run a fresh location check.</span>
+              </div>
               <input
                 required
+                minLength={3}
+                maxLength={1000}
                 value={reopenReason}
                 onChange={(e) => setReopenReason(e.target.value)}
+                disabled={reopenBusy}
                 placeholder="Briefly describe what remains unresolved..."
-                className="h-11 rounded-xl bg-card px-4 text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-danger"
+                className="h-11 rounded-xl bg-card px-4 text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-danger disabled:opacity-60"
               />
-              <div className="flex gap-2">
+              {reopenError && (
+                <div className="flex flex-col gap-2">
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-xs text-danger"
+                  >
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+                    <span>{reopenError}</span>
+                  </div>
+                  {reopenLocationState === 'permission_blocked' && <LocationPermissionHelp />}
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="submit"
-                  className="h-10 rounded-xl bg-danger px-5 text-xs font-semibold text-white transition-colors hover:bg-danger/90"
+                  disabled={reopenBusy}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-danger px-5 text-xs font-semibold text-white transition-colors hover:bg-danger/90 disabled:opacity-60"
                 >
-                  Confirm Reopen
+                  {reopenBusy && <Loader2 className="size-3.5 animate-spin" aria-hidden />}
+                  {reopenBusy
+                    ? reopenLocationState === 'checking'
+                      ? 'Verifying Location…'
+                      : 'Reopening…'
+                    : reopenError
+                      ? 'Retry Location & Reopen'
+                      : 'Confirm Reopen'}
                 </button>
                 <button
                   type="button"
-                  onClick={() => setReopenOpen(false)}
-                  className="h-10 rounded-xl bg-card px-4 text-xs font-medium"
+                  disabled={reopenBusy}
+                  onClick={() => {
+                    setReopenStep('closed')
+                    setReopenError(null)
+                    setReopenLocationState('idle')
+                  }}
+                  className="h-10 rounded-xl bg-card px-4 text-xs font-medium disabled:opacity-60"
                 >
                   Cancel
                 </button>

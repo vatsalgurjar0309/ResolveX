@@ -42,6 +42,7 @@ export interface VoiceCollectedFields {
   smokeVisible: boolean | null
   evacuationRequired: boolean | null
   startedWhen: string
+  ambiguousBlockLetter?: string
   userResponses: string[]
   askedKeys: string[]
   language: TriageAnalysis['detectedLanguage']
@@ -187,56 +188,83 @@ function extractLocation(
   prevHint: string,
   prevSpot: string,
   wasLocationAsked: boolean,
-): { building: string; buildingHint: string; exactSpot: string } {
+  prevAmbiguousLetter?: string,
+): { building: string; buildingHint: string; exactSpot: string; ambiguousBlockLetter: string } {
   const lower = utterance.toLowerCase()
-  let buildingHint =
-    prevHint ||
-    (lower.includes('hostel') || lower.includes('हॉस्टल')
+  const isCorrection = /\b(actually|sorry|nahi|make it|change to|instead|correction)\b/i.test(lower) || /\bno,\s*/i.test(lower)
+  const turnHint =
+    lower.includes('hostel') || lower.includes('हॉस्टल')
       ? 'hostel'
       : lower.includes('lecture') || lower.includes('class') || lower.includes('academic')
         ? 'academic'
-        : '')
+        : ''
+  let buildingHint = turnHint || prevHint
 
   let building = prevBuilding
+  let matchedExplicitBuilding = false
+  let ambiguousBlockLetter = prevAmbiguousLetter || ''
+
   for (const exact of campusBuildings) {
     if (lower.includes(exact.toLowerCase())) {
       building = exact
+      matchedExplicitBuilding = true
+      ambiguousBlockLetter = ''
       break
     }
   }
-  if (building === prevBuilding) {
+  if (!matchedExplicitBuilding) {
     for (const alias of BUILDING_ALIASES) {
       if (alias.patterns.some((p) => lower.includes(p))) {
         building = alias.canonical
         if (alias.hint) buildingHint = alias.hint
+        matchedExplicitBuilding = true
+        ambiguousBlockLetter = ''
         break
       }
     }
   }
 
-  // Handle concise block replies like "Block C" or "C block" with hostel/academic memory
-  if (!building || building === prevBuilding) {
+  // Handle concise block replies like "Block B" or "B block"
+  if (!matchedExplicitBuilding && (!building || isCorrection)) {
     const blk = lower.match(/\bblock\s*([a-d])\b|\b([a-d])\s*block\b/i)
     if (blk) {
       const letter = (blk[1] || blk[2]).toUpperCase()
       if (buildingHint === 'hostel' || letter === 'C' || letter === 'D') {
         building = `Hostel Block ${letter}`
         buildingHint = 'hostel'
-      } else {
+        ambiguousBlockLetter = ''
+      } else if (buildingHint === 'academic') {
         building = `Academic Block ${letter}`
         buildingHint = 'academic'
+        ambiguousBlockLetter = ''
+      } else {
+        // Block A or Block B without academic/hostel context -> ask to clarify
+        building = ''
+        ambiguousBlockLetter = letter
       }
+    } else if (prevAmbiguousLetter && turnHint) {
+      building = `${turnHint === 'hostel' ? 'Hostel' : 'Academic'} Block ${prevAmbiguousLetter}`
+      ambiguousBlockLetter = ''
     } else if (wasLocationAsked) {
       const single = lower.trim().match(/^(?:block\s*)?([a-d])$/i)
       if (single) {
         const letter = single[1].toUpperCase()
-        building = buildingHint === 'hostel' || letter === 'C' || letter === 'D' ? `Hostel Block ${letter}` : `Academic Block ${letter}`
+        if (buildingHint === 'hostel' || letter === 'C' || letter === 'D') {
+          building = `Hostel Block ${letter}`
+          ambiguousBlockLetter = ''
+        } else if (buildingHint === 'academic') {
+          building = `Academic Block ${letter}`
+          ambiguousBlockLetter = ''
+        } else {
+          building = ''
+          ambiguousBlockLetter = letter
+        }
       }
     }
   }
 
   // Lecture hall / classroom automatic zone
-  if (!building && /\b(?:lecture hall|lh|seminar hall|classroom|class room)\s*[a-z0-9-]+\b/i.test(lower)) {
+  if (!building && !ambiguousBlockLetter && /\b(?:lecture hall|lh|seminar hall|classroom|class room)\s*[a-z0-9-]+\b/i.test(lower)) {
     building = 'Academic Block A'
     buildingHint = 'academic'
   }
@@ -265,26 +293,30 @@ function extractLocation(
     }
   }
 
-  if (newSpots.length === 0 && wasLocationAsked) {
+  if (newSpots.length === 0 && wasLocationAsked && !prevAmbiguousLetter) {
     const trimmed = cleanPhrase(utterance)
     if (
       trimmed.length >= 3 &&
       !/^(?:hostel|academic)?\s*block\s*[a-d]$/i.test(trimmed) &&
-      !/^(yes|no|yeah|nope|ok|haan|nahi)$/i.test(trimmed)
+      !/^(yes|no|yeah|nope|ok|haan|nahi|academic|hostel)$/i.test(trimmed)
     ) {
       newSpots.push(trimmed)
     }
   }
 
-  for (const spot of newSpots) {
-    if (!exactSpot) {
-      exactSpot = spot
-    } else if (!exactSpot.toLowerCase().includes(spot.toLowerCase()) && !spot.toLowerCase().includes(exactSpot.toLowerCase())) {
-      exactSpot = `${exactSpot} · ${spot}`
+  if (isCorrection && newSpots.length > 0) {
+    exactSpot = newSpots.join(' · ')
+  } else {
+    for (const spot of newSpots) {
+      if (!exactSpot) {
+        exactSpot = spot
+      } else if (!exactSpot.toLowerCase().includes(spot.toLowerCase()) && !spot.toLowerCase().includes(exactSpot.toLowerCase())) {
+        exactSpot = `${exactSpot} · ${spot}`
+      }
     }
   }
 
-  return { building, buildingHint, exactSpot }
+  return { building, buildingHint, exactSpot, ambiguousBlockLetter }
 }
 
 function extractAffectedCount(text: string): number | null {
@@ -453,7 +485,8 @@ export async function processVoiceIntakeWithEngine(input: {
     prev.building ?? '',
     prev.buildingHint ?? '',
     prev.exactSpot ?? '',
-    lastAsked === 'location' || lastAsked === 'exact_spot' || lastAsked === 'lost_location' || lastAsked === 'water_scope',
+    lastAsked === 'location' || lastAsked === 'exact_spot' || lastAsked === 'lost_location' || lastAsked === 'water_scope' || lastAsked === 'clarify_block',
+    prev.ambiguousBlockLetter,
   )
 
   const locationCombined = [loc.building, loc.exactSpot].filter(Boolean).join(' · ') || loc.building || loc.exactSpot
@@ -515,6 +548,7 @@ export async function processVoiceIntakeWithEngine(input: {
     smokeVisible,
     evacuationRequired,
     startedWhen: prev.startedWhen || (/\b(just now|this morning|yesterday|minutes?|hours?|abhi|subah)\b/i.test(cleanUtterance) ? cleanPhrase(cleanUtterance) : ''),
+    ambiguousBlockLetter: loc.ambiguousBlockLetter || undefined,
     userResponses,
     askedKeys,
     language,
@@ -529,7 +563,13 @@ export async function processVoiceIntakeWithEngine(input: {
   const alreadyHasAnyLocation = Boolean(nextCollected.building || nextCollected.exactSpot)
   const responseCount = userResponses.length
 
-  if (scenario) {
+  if (loc.ambiguousBlockLetter && !nextCollected.building && !askedKeys.includes('clarify_block')) {
+    nextQuestionKey = 'clarify_block'
+    nextQuestionText =
+      language === 'Hindi' || language === 'Bilingual (Hindi + English)'
+        ? `Kya aap Academic Block ${loc.ambiguousBlockLetter} ki baat kar rahe hain ya Hostel Block ${loc.ambiguousBlockLetter} ki?`
+        : `I noted ${loc.exactSpot ? `${loc.exactSpot}, ` : ''}Block ${loc.ambiguousBlockLetter}. Did you mean Academic Block ${loc.ambiguousBlockLetter} or Hostel Block ${loc.ambiguousBlockLetter}?`
+  } else if (scenario) {
     // 1. Check scenario-specific mandatory clarification ONLY if not already answered AND never asked before
     if (
       scenario.primaryQuestionKey === 'smoke_visible' &&

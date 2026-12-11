@@ -5,11 +5,13 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Eye,
   HelpCircle,
   History,
   Inbox,
   MessageSquare,
   ShieldAlert,
+  ShieldCheck,
   Star,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -26,7 +28,7 @@ import { ResolverPanel, type PlanState } from '@/components/staff/resolver-panel
 
 type StaffTab = 'command' | 'alerts' | 'history'
 
-export function StaffQueue() {
+export function StaffQueue({ initialTicketId }: { initialTicketId?: string }) {
   const {
     complaints,
     currentUser,
@@ -42,7 +44,7 @@ export function StaffQueue() {
 
   const [tab, setTab] = useState<StaffTab>('command')
   const [selectedDept, setSelectedDept] = useState<DepartmentName | 'All'>('All')
-  const [selectedId, setSelectedId] = useState<string>('')
+  const [selectedId, setSelectedId] = useState<string>(initialTicketId ?? '')
   const [plans, setPlans] = useState<Record<string, PlanState>>({})
   const [recommendation, setRecommendation] = useState<StaffWorkRecommendation | null>(null)
   const [remarkText, setRemarkText] = useState('')
@@ -385,12 +387,88 @@ export function StaffQueue() {
                           )}
 
                           {selectedTicket.imageDataUrl && (
-                            <div className="overflow-hidden rounded-2xl bg-surface/40">
-                              <img
-                                src={selectedTicket.imageDataUrl}
-                                alt="Student evidence"
-                                className="max-h-60 w-full object-cover"
-                              />
+                            <div className="grid gap-4 rounded-2xl bg-surface/40 p-4 sm:grid-cols-2 sm:items-start">
+                              <div className="overflow-hidden rounded-xl bg-card">
+                                <img
+                                  src={selectedTicket.imageDataUrl}
+                                  alt={selectedTicket.imageName ?? 'Student evidence'}
+                                  className="max-h-64 w-full object-cover"
+                                />
+                                {selectedTicket.imageName && (
+                                  <p className="px-3.5 py-2 text-[11px] text-muted-foreground">
+                                    Attachment · {selectedTicket.imageName}
+                                  </p>
+                                )}
+                              </div>
+
+                              <div className="flex flex-col gap-3 rounded-xl bg-card/90 p-4 text-xs">
+                                <p className="text-[11px] font-semibold tracking-[0.14em] text-copper uppercase">
+                                  Photo Evidence Review
+                                </p>
+
+                                {selectedTicket.photoEvidenceReview?.status === 'verified' ? (
+                                  <>
+                                    <div className="flex flex-wrap gap-2">
+                                      <span
+                                        className={cn(
+                                          'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
+                                          selectedTicket.photoEvidenceReview.relevance === 'Supports the report'
+                                            ? 'bg-success-soft text-success'
+                                            : selectedTicket.photoEvidenceReview.relevance === 'Partially supports the report'
+                                              ? 'bg-accent-soft text-copper'
+                                              : selectedTicket.photoEvidenceReview.relevance === 'Doesn’t show the reported issue'
+                                                ? 'bg-warning-soft text-warning'
+                                                : 'bg-surface text-muted-foreground',
+                                        )}
+                                      >
+                                        <Eye className="size-3" aria-hidden />
+                                        {selectedTicket.photoEvidenceReview.relevance}
+                                      </span>
+                                      <span
+                                        className={cn(
+                                          'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
+                                          selectedTicket.photoEvidenceReview.imageIntegrity ===
+                                            'No obvious signs of alteration'
+                                            ? 'bg-success-soft text-success'
+                                            : selectedTicket.photoEvidenceReview.imageIntegrity ===
+                                                'Possible alteration — staff review'
+                                              ? 'bg-warning-soft text-warning'
+                                              : 'bg-surface text-muted-foreground',
+                                        )}
+                                      >
+                                        <ShieldCheck className="size-3" aria-hidden />
+                                        {selectedTicket.photoEvidenceReview.imageIntegrity}
+                                      </span>
+                                    </div>
+
+                                    <p className="leading-relaxed text-foreground">
+                                      {selectedTicket.photoEvidenceReview.visibleObservations}
+                                    </p>
+
+                                    <p className="leading-relaxed text-muted-foreground">
+                                      <strong className="text-foreground">Reason:</strong>{' '}
+                                      {selectedTicket.photoEvidenceReview.reason}
+                                    </p>
+
+                                    {selectedTicket.photoEvidenceReview.suggestedNextStep && (
+                                      <p className="rounded-lg bg-surface/70 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                                        <strong className="text-foreground">Suggested next step:</strong>{' '}
+                                        {selectedTicket.photoEvidenceReview.suggestedNextStep}
+                                      </p>
+                                    )}
+                                  </>
+                                ) : (
+                                  <div className="flex flex-col gap-2">
+                                    <span className="inline-flex w-fit items-center gap-1.5 rounded-full bg-surface px-2.5 py-1 text-[11px] font-semibold text-muted-foreground">
+                                      Awaiting staff review
+                                    </span>
+                                    <p className="leading-relaxed text-muted-foreground">
+                                      No server-verified AI photo review is attached to this upload. Please inspect the
+                                      image directly on site or in queue.
+                                    </p>
+                                  </div>
+                                )}
+                              </div>
                             </div>
                           )}
 

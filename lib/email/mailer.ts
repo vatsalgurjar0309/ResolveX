@@ -55,10 +55,12 @@ function getSmtpSettings(): SmtpSettings | null {
 export function getEmailConfigStatus() {
   const email = process.env.SMTP_EMAIL?.trim() || ''
   const password = process.env.SMTP_APP_PASSWORD?.trim() || ''
+  const host = process.env.SMTP_HOST?.trim() || ''
   return {
-    configured: Boolean(email && password),
+    configured: Boolean(email && (password || host)),
     hasEmail: Boolean(email),
     hasAppPassword: Boolean(password),
+    hasCustomHost: Boolean(host),
     senderEmail: email ? email.replace(/(.{2}).+(@.+)/, '$1***$2') : null,
   }
 }
@@ -338,8 +340,22 @@ async function deliverEmail(params: {
 
     const accepted = Array.isArray(info.accepted) ? info.accepted.map(String) : []
     const rejected = Array.isArray(info.rejected) ? info.rejected.map(String) : []
+    if (accepted.length === 0) {
+      const rejectMsg = rejected.length > 0 ? `SMTP server rejected recipient(s): ${rejected.join(', ')}` : 'SMTP server did not accept any recipients.'
+      console.error(`[ResolveX Mailer] Failed (${params.event}) -> ${to.join(', ')}: ${rejectMsg}`)
+      return {
+        event: params.event,
+        sent: false,
+        to,
+        subject: params.subject,
+        accepted,
+        rejected,
+        error: rejectMsg,
+      }
+    }
+
     console.info(
-      `[ResolveX Mailer] Sent (${params.event}) -> ${to.join(', ')} | subject="${params.subject}" | messageId=${info.messageId}`,
+      `[ResolveX Mailer] Accepted by SMTP (${params.event}) -> ${accepted.join(', ')} | subject="${params.subject}" | messageId=${info.messageId}`,
     )
 
     return {
@@ -452,50 +468,52 @@ export async function sendComplaintAssignedEmail(input: {
   const assignedBadge = STATUS_STYLE.assigned
   const appUrl = getAppBaseUrl()
   const staffUrl = `${appUrl}/staff?ticket=${encodeURIComponent(input.complaintId)}`
-  const subject = 'New Complaint Assigned'
+  const cleanTitle = input.title.trim().replace(/\s+/g, ' ')
+  const subjectTitle = cleanTitle.length > 72 ? `${cleanTitle.slice(0, 69)}...` : cleanTitle
+  const subject = `New complaint assigned · ${input.complaintId} · ${subjectTitle}`
 
   const html = renderResolvexEmailHtml({
     preheader: `${input.complaintId} (${input.priority.toUpperCase()}) at ${input.location} assigned to ${input.staffName}.`,
     eyebrow: 'Department Dispatch Alert',
     headline: `New issue assigned to ${input.staffName}`,
-    intro: `A campus complaint has been routed to ${input.department}. Please review the incident details below and update ticket progress promptly to remain within SLA.`,
+    intro: `A campus complaint has been assigned to you under ${input.department}. Open the authenticated staff dashboard to inspect any photo evidence, student details, and update ticket progress.`,
     badgesHtml:
       badgeHtml(assignedBadge.label, assignedBadge.bg, assignedBadge.color, assignedBadge.border) +
       badgeHtml(prio.label, prio.bg, prio.color, prio.border),
     rows: [
-      { label: 'Complaint ID', value: input.complaintId, strong: true },
+      { label: 'Ticket ID', value: input.complaintId, strong: true },
       { label: 'Issue Title', value: input.title, strong: true },
-      { label: 'Category', value: input.category },
-      { label: 'Department', value: input.department },
+      { label: 'Campus Location', value: input.location, strong: true },
       { label: 'Priority', value: prio.label, strong: true },
-      { label: 'Location', value: input.location },
-      { label: 'Target ETA', value: input.eta },
-      { label: 'Reported By (Student)', value: `${input.studentName} (${input.studentRollNo})` },
-      { label: 'Student Email', value: input.studentEmail || 'On file in Student Directory' },
+      { label: 'Department', value: input.department },
+      { label: 'Category', value: input.category },
+      { label: 'Target SLA', value: input.eta },
     ],
     callout: {
-      title: 'Complaint Description',
+      title: 'Issue Summary',
       body: input.description || input.title,
       tone: input.priority === 'critical' ? 'alert' : 'neutral',
     },
-    ctaLabel: 'Open Staff Command Center',
+    ctaLabel: 'Open staff dashboard',
     ctaUrl: staffUrl,
+    footerNote: 'Photo evidence and sensitive student details are kept inside the authenticated staff dashboard.',
   })
 
   const text = [
     `ResolveX — ${TAGLINE}`,
     '',
-    `New Complaint Assigned: ${input.complaintId}`,
-    `Title: ${input.title}`,
+    `New complaint assigned: ${input.complaintId}`,
+    `Ticket ID: ${input.complaintId}`,
+    `Issue Title: ${input.title}`,
+    `Campus Location: ${input.location}`,
     `Priority: ${input.priority.toUpperCase()}`,
-    `Category: ${input.category}`,
     `Department: ${input.department}`,
-    `Location: ${input.location}`,
-    `ETA: ${input.eta}`,
-    `Student: ${input.studentName} (${input.studentRollNo}) | ${input.studentEmail || 'On file'}`,
-    `Description: ${input.description || input.title}`,
+    `Category: ${input.category}`,
+    `Target SLA: ${input.eta}`,
+    `Summary: ${input.description || input.title}`,
     '',
-    `Open Staff Queue: ${staffUrl}`,
+    `Open staff dashboard: ${staffUrl}`,
+    '(Photo evidence and student details are available inside the authenticated staff dashboard.)',
   ].join('\n')
 
   return deliverEmail({
@@ -588,47 +606,49 @@ export async function sendComplaintResolvedEmail(input: {
   const st = STATUS_STYLE.resolved
   const prio = PRIORITY_STYLE[input.priority] ?? PRIORITY_STYLE.medium
   const appUrl = getAppBaseUrl()
-  const feedbackUrl = `${appUrl}/student?ticket=${encodeURIComponent(input.complaintId)}#feedback`
-  const subject = `Complaint Resolved (${input.complaintId}) - ResolveX`
+  const reviewUrl = `${appUrl}/student?ticket=${encodeURIComponent(input.complaintId)}#feedback`
+  const subject = `Your complaint ${input.complaintId} was marked resolved`
 
   const html = renderResolvexEmailHtml({
-    preheader: `${input.complaintId} marked resolved by ${input.resolvedBy}. Confirm resolution and submit feedback.`,
+    preheader: `${input.complaintId} was marked resolved. Please confirm the fix or reopen the ticket if the problem continues.`,
     eyebrow: 'Resolution & Verification Required',
-    headline: 'Your campus complaint has been resolved',
-    intro: `Hello ${input.studentName}, ${input.resolvedBy} (${input.department}) has marked ticket ${input.complaintId} as resolved. Please review the summary below and confirm closure or rate the service quality.`,
+    headline: `Your complaint ${input.complaintId} was marked resolved`,
+    intro: `Hello ${input.studentName}, staff marked your issue as resolved. Please confirm the fix or reopen the ticket if the problem continues.`,
     badgesHtml:
       badgeHtml(st.label, st.bg, st.color, st.border) +
-      badgeHtml('Awaiting Student Feedback', '#eff6ff', '#1e40af', '#bfdbfe') +
+      badgeHtml('Awaiting Student Confirmation', '#eff6ff', '#1e40af', '#bfdbfe') +
       badgeHtml(prio.label, prio.bg, prio.color, prio.border),
     rows: [
       { label: 'Complaint ID', value: input.complaintId, strong: true },
-      { label: 'Issue Title', value: input.title },
+      { label: 'Issue Title', value: input.title, strong: true },
       { label: 'Department', value: input.department },
       { label: 'Resolved By', value: input.resolvedBy },
       { label: 'Current Status', value: 'Resolved · Pending Student Confirmation', strong: true },
     ],
-    callout: {
-      title: 'Resolution Summary',
-      body: input.resolutionSummary,
-      tone: 'success',
-    },
-    ctaLabel: 'Confirm Resolution & Submit Feedback',
-    ctaUrl: feedbackUrl,
-    footerNote: `If the issue still persists, you can reopen ${input.complaintId} directly from the Student Feedback panel.`,
+    callout: input.resolutionSummary?.trim()
+      ? {
+          title: 'Resolution Note',
+          body: input.resolutionSummary.trim(),
+          tone: 'success',
+        }
+      : undefined,
+    ctaLabel: 'Review resolution',
+    ctaUrl: reviewUrl,
+    footerNote: `If the issue still continues, you can reopen ${input.complaintId} from your signed-in student portal.`,
   })
 
   const text = [
     `ResolveX — ${TAGLINE}`,
     '',
-    `Complaint Resolved: ${input.complaintId}`,
+    `Your complaint ${input.complaintId} was marked resolved`,
     `Title: ${input.title}`,
     `Department: ${input.department}`,
     `Resolved By: ${input.resolvedBy}`,
+    ...(input.resolutionSummary?.trim() ? ['', `Resolution Note:`, input.resolutionSummary.trim()] : []),
     '',
-    `Resolution Summary:`,
-    input.resolutionSummary,
+    'Staff marked your issue as resolved. Please confirm the fix or reopen the ticket if the problem continues.',
     '',
-    `Confirm resolution & submit feedback: ${feedbackUrl}`,
+    `Review resolution: ${reviewUrl}`,
   ].join('\n')
 
   return deliverEmail({

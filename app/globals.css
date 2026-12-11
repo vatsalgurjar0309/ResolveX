@@ -137,3 +137,41 @@
     0 14px 36px -12px rgb(19 38 56 / 0.14),
     0 2px 8px -2px rgb(19 38 56 / 0.06);
 }
+
+/* Scoped Public Homepage Design System (#111714 Charcoal + #D5F64A Electric Lime) */
+html:has(.resolvex-home-root) {
+  scroll-behavior: auto;
+  background-color: #111714;
+  color-scheme: dark;
+}
+
+.resolvex-home-root {
+  --home-bg: #111714;
+  --home-bg-deep: #0a100d;
+  --home-accent: #d5f64a;
+  --home-text: #f5f5ed;
+  --home-text-muted: #a3aca5;
+  --home-card: #19211c;
+  --home-border: #303c32;
+  --home-success: #65d98b;
+  --home-warning: #f2ba49;
+  --home-critical: #f87171;
+  background-color: var(--home-bg);
+  color: var(--home-text);
+  font-family: var(--font-geist-sans), var(--font-manrope), system-ui, -apple-system, sans-serif;
+}
+
+.resolvex-home-root code,
+.resolvex-home-root .font-mono {
+  font-family: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .resolvex-home-root *,
+  .resolvex-home-root *::before,
+  .resolvex-home-root *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,7 +1,6 @@
 import { formatNowLabel, fallbackHash } from '@/lib/auth-utils'
 import {
   sendComplaintAssignedEmail,
-  sendComplaintCreatedEmail,
   sendComplaintEscalatedEmail,
   sendComplaintResolvedEmail,
   sendStatusUpdatedEmail,
@@ -25,6 +24,7 @@ import type {
   DepartmentConfig,
   DepartmentName,
   EscalationTier,
+  PhotoEvidenceReview,
   Priority,
   StaffMember,
   Status,
@@ -91,6 +91,7 @@ async function lookupStaffEmail(sb: DbClient, staffId?: string | null, departmen
       const fromUser = await lookupUserEmail(sb, String(data.user_id))
       if (fromUser) return fromUser
     }
+    return ''
   }
   if (department) {
     const { data } = await sb
@@ -282,6 +283,7 @@ export async function fetchCampusBootstrap(): Promise<CampusBootstrapResult> {
       voiceUsed: Boolean(c.voice_used),
       imageDataUrl: c.image_data_url ?? undefined,
       imageName: c.image_name ?? undefined,
+      photoEvidenceReview: (c.photo_evidence_review as PhotoEvidenceReview | null) ?? undefined,
       acceptedByStaff: Boolean(c.accepted_by_staff),
       infoRequested: Boolean(c.info_requested),
       infoRequestPrompt: c.info_request_prompt ?? undefined,
@@ -564,17 +566,22 @@ export async function createComplaintInSupabase(payload: {
   studentId: string
   studentName: string
   studentRollNo: string
+  verifiedStaffOverride?: { id: string; name: string; email?: string; userId?: string | null }
+  photoEvidenceReview?: PhotoEvidenceReview
   analysis: TriageAnalysis & { similarReportsCount?: number; estimatedImpactStudents?: number }
 }) {
   const sb = getSupabaseServer()
   if (!sb) throw new Error('Supabase is not configured.')
 
-  const { data: staffRows } = await sb
-    .from('staff')
-    .select('id, name, email')
-    .eq('department', payload.analysis.department)
-    .eq('active', true)
-    .limit(1)
+  const { data: staffRows } = payload.verifiedStaffOverride
+    ? { data: null }
+    : await sb
+        .from('staff')
+        .select('id, user_id, name, email')
+        .eq('department', payload.analysis.department)
+        .eq('active', true)
+        .order('name', { ascending: true })
+        .limit(1)
 
   const { data: deptRow } = await sb
     .from('departments')
@@ -583,11 +590,13 @@ export async function createComplaintInSupabase(payload: {
     .maybeSingle()
 
   const fallbackOwner = departmentDirectory[payload.analysis.department]
-  const ownerId = staffRows?.[0]?.id ?? fallbackOwner.ownerId
-  const ownerName = staffRows?.[0]?.name ?? payload.analysis.owner ?? fallbackOwner.owner
+  const ownerId = payload.verifiedStaffOverride?.id ?? staffRows?.[0]?.id ?? fallbackOwner.ownerId
+  const ownerName = payload.verifiedStaffOverride?.name ?? staffRows?.[0]?.name ?? payload.analysis.owner ?? fallbackOwner.owner
+  const staffUserId = payload.verifiedStaffOverride?.userId ?? staffRows?.[0]?.user_id ?? null
   const staffEmail =
+    payload.verifiedStaffOverride?.email ||
     (staffRows?.[0]?.email ? String(staffRows[0].email).trim() : '') ||
-    (await lookupStaffEmail(sb, ownerId, payload.analysis.department))
+    (await lookupStaffEmail(sb, ownerId))
   const studentEmail = await lookupUserEmail(sb, payload.studentId)
 
   const ticketId = `CR-${Math.floor(2510 + (Date.now() % 7400))}`
@@ -619,6 +628,7 @@ export async function createComplaintInSupabase(payload: {
     voice_used: Boolean(payload.voiceUsed),
     image_data_url: payload.imageDataUrl ?? null,
     image_name: payload.imageName ?? null,
+    photo_evidence_review: payload.photoEvidenceReview ?? null,
     accepted_by_staff: false,
     info_requested: false,
     escalation_tier: 0,
@@ -707,10 +717,10 @@ export async function createComplaintInSupabase(payload: {
     {
       id: `n-${Date.now()}-2`,
       recipient_role: 'staff',
-      recipient_id: null,
+      recipient_id: staffUserId,
       complaint_id: ticketId,
       title: `${isEmergency ? 'EMERGENCY ' : ''}${payload.analysis.priority.toUpperCase()} Ticket · ${ticketId}`,
-      message: `${payload.title} (${payload.location}) routed to ${payload.analysis.department}.`,
+      message: `${payload.title} (${payload.location}) routed to ${payload.analysis.department} · Assigned to ${ownerName}.`,
       kind: isEmergency ? 'emergency' : 'assignment',
       read: false,
     },
@@ -731,37 +741,23 @@ export async function createComplaintInSupabase(payload: {
 
   await sb.from('notifications').insert(notifs)
 
-  const emailNotifications = await Promise.all([
-    sendComplaintCreatedEmail({
-      studentEmail,
-      studentName: payload.studentName,
-      complaintId: ticketId,
-      title: payload.title,
-      category: payload.analysis.category,
-      priority: payload.analysis.priority,
-      department: payload.analysis.department,
-      eta: payload.analysis.estimatedResolutionText,
-      location: payload.location,
-      ownerName,
-    }),
-    sendComplaintAssignedEmail({
-      staffEmail,
-      staffName: ownerName,
-      complaintId: ticketId,
-      title: payload.title,
-      description: payload.description || payload.title,
-      category: payload.analysis.category,
-      priority: payload.analysis.priority,
-      department: payload.analysis.department,
-      location: payload.location,
-      eta: payload.analysis.estimatedResolutionText,
-      studentName: payload.studentName,
-      studentRollNo: payload.studentRollNo,
-      studentEmail,
-    }),
-  ])
+  const assignedEmail = await sendComplaintAssignedEmail({
+    staffEmail,
+    staffName: ownerName,
+    complaintId: ticketId,
+    title: payload.title,
+    description: payload.description || payload.title,
+    category: payload.analysis.category,
+    priority: payload.analysis.priority,
+    department: payload.analysis.department,
+    location: payload.location,
+    eta: payload.analysis.estimatedResolutionText,
+    studentName: payload.studentName,
+    studentRollNo: payload.studentRollNo,
+    studentEmail,
+  })
 
-  return { id: ticketId, emailNotifications }
+  return { id: ticketId, emailNotifications: [assignedEmail] }
 }
 
 export async function runCampusActionInSupabase(action: string, payload: Record<string, unknown>) {
@@ -829,20 +825,63 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
       const { data: comp } = await sb.from('complaints').select('*').eq('id', id).single()
       if (!comp) throw new Error('Complaint not found')
 
+      if (nextStatus === 'resolved' && comp.status === 'resolved') {
+        const skippedResult: EmailDispatchResult = {
+          event: 'complaint_resolved',
+          sent: false,
+          skipped: true,
+          reason: 'Complaint is already resolved; duplicate resolution email skipped.',
+          to: [],
+          subject: `Your complaint ${id} was marked resolved`,
+        }
+        console.warn(`[ResolveX Mailer] Skipped (complaint_resolved) for ${id}: ${skippedResult.reason}`)
+        return { ok: true, emailNotifications: [skippedResult] }
+      }
+
       const stageOrder: Status[] = ['submitted', 'under_review', 'assigned', 'in_progress', 'resolved']
       const nextIndex = stageOrder.indexOf(nextStatus)
 
-      await sb
-        .from('complaints')
-        .update({
-          status: nextStatus,
-          accepted_by_staff: nextIndex >= 2 ? true : comp.accepted_by_staff,
-          verification_status: nextStatus === 'resolved' ? 'pending' : comp.verification_status,
-          resolved_at: nextStatus === 'resolved' ? now : comp.resolved_at,
-          resolution_hours: nextStatus === 'resolved' ? Math.max(1, Math.round(Number(comp.hours_elapsed) || 2)) : comp.resolution_hours,
-          escalation_tier: nextStatus === 'resolved' ? 0 : comp.escalation_tier,
-        })
-        .eq('id', id)
+      if (nextStatus === 'resolved') {
+        const { data: transitioned } = await sb
+          .from('complaints')
+          .update({
+            status: nextStatus,
+            accepted_by_staff: true,
+            verification_status: 'pending',
+            resolved_at: now,
+            resolution_hours: Math.max(1, Math.round(Number(comp.hours_elapsed) || 2)),
+            escalation_tier: 0,
+          })
+          .eq('id', id)
+          .neq('status', 'resolved')
+          .select('id')
+          .maybeSingle()
+
+        if (!transitioned?.id) {
+          const skippedResult: EmailDispatchResult = {
+            event: 'complaint_resolved',
+            sent: false,
+            skipped: true,
+            reason: 'Concurrent resolve request skipped; ticket was already marked resolved.',
+            to: [],
+            subject: `Your complaint ${id} was marked resolved`,
+          }
+          console.warn(`[ResolveX Mailer] Skipped (complaint_resolved) for ${id}: ${skippedResult.reason}`)
+          return { ok: true, emailNotifications: [skippedResult] }
+        }
+      } else {
+        await sb
+          .from('complaints')
+          .update({
+            status: nextStatus,
+            accepted_by_staff: nextIndex >= 2 ? true : comp.accepted_by_staff,
+            verification_status: comp.verification_status,
+            resolved_at: comp.resolved_at,
+            resolution_hours: comp.resolution_hours,
+            escalation_tier: comp.escalation_tier,
+          })
+          .eq('id', id)
+      }
 
       for (let i = 0; i < stageOrder.length; i++) {
         const st = stageOrder[i]
@@ -1053,19 +1092,72 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
     }
 
     case 'reopen_complaint': {
-      const id = String(payload.complaintId)
-      const reason = String(payload.reason || 'Issue persists after inspection.').trim()
-      const { data: comp } = await sb.from('complaints').select('*').eq('id', id).single()
-      if (!comp) throw new Error('Complaint not found')
-      await sb
+      const id = String(payload.complaintId || '').trim()
+      const studentId = String(payload.studentId || '').trim()
+      const reason = String(payload.reason || '').trim()
+      if (!id || !studentId || reason.length < 3) {
+        const err = new Error('Complaint ID, student session, and reopen reason are required.') as Error & {
+          status?: number
+          code?: string
+        }
+        err.status = 400
+        err.code = 'INVALID_REQUEST'
+        throw err
+      }
+
+      const { data: comp } = await sb
+        .from('complaints')
+        .select('id, student_id, status, verification_status, reopen_count')
+        .eq('id', id)
+        .maybeSingle()
+
+      if (!comp) {
+        const err = new Error('Complaint not found.') as Error & { status?: number; code?: string }
+        err.status = 404
+        err.code = 'NOT_FOUND'
+        throw err
+      }
+      if (comp.student_id !== studentId) {
+        const err = new Error('You can only reopen your own complaints.') as Error & { status?: number; code?: string }
+        err.status = 403
+        err.code = 'FORBIDDEN'
+        throw err
+      }
+      if (comp.status !== 'resolved' || comp.verification_status !== 'pending') {
+        const err = new Error(
+          'This complaint can no longer be reopened because it is not resolved and awaiting verification.',
+        ) as Error & { status?: number; code?: string }
+        err.status = 409
+        err.code = 'REOPEN_CONFLICT'
+        throw err
+      }
+
+      // Atomic conditional write prevents concurrent requests from reopening the same ticket twice.
+      const { data: updated, error: updateErr } = await sb
         .from('complaints')
         .update({
           status: 'assigned',
           verification_status: 'reopened',
-          reopen_count: Number(comp.reopen_count) + 1,
+          reopen_count: Number(comp.reopen_count ?? 0) + 1,
           reopen_reason: reason,
         })
         .eq('id', id)
+        .eq('student_id', studentId)
+        .eq('status', 'resolved')
+        .eq('verification_status', 'pending')
+        .select('id, title, department, submitted_by')
+        .maybeSingle()
+
+      if (updateErr) throw new Error(updateErr.message)
+      if (!updated) {
+        const err = new Error(
+          'This complaint was already updated or reopened. Refresh to see the latest status.',
+        ) as Error & { status?: number; code?: string }
+        err.status = 409
+        err.code = 'REOPEN_CONFLICT'
+        throw err
+      }
+
       await sb
         .from('complaint_updates')
         .update({ done: false })
@@ -1078,7 +1170,7 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
         stage: 'assigned',
         label: `Reopened by student: ${reason}`,
         detail: `Reopened by student: ${reason}`,
-        actor: comp.submitted_by,
+        actor: updated.submitted_by,
         actor_role: 'student',
         update_type: 'reopen',
         done: true,
@@ -1090,7 +1182,7 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
           recipient_id: null,
           complaint_id: id,
           title: `Complaint Reopened · ${id}`,
-          message: `${comp.submitted_by} reopened "${comp.title}": ${reason}`,
+          message: `${updated.submitted_by} reopened "${updated.title}": ${reason}`,
           kind: 'reopen',
           read: false,
         },
@@ -1100,7 +1192,7 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
           recipient_id: null,
           complaint_id: id,
           title: `Reopened Ticket Alert · ${id}`,
-          message: `${id} (${comp.department}) reopened: ${reason}`,
+          message: `${id} (${updated.department}) reopened: ${reason}`,
           kind: 'reopen',
           read: false,
         },

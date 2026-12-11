@@ -9,7 +9,11 @@ export const metadata: Metadata = {
   title: 'Staff Command Center · CampusResolve AI',
 }
 
-export default async function StaffPage() {
+export default async function StaffPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ ticket?: string }>
+}) {
   const session = await getServerSession()
   if (!session) {
     redirect('/login?role=staff')
@@ -18,5 +22,8 @@ export default async function StaffPage() {
     return <RoleAccessDenied requiredRole="staff" currentRole={session.role} currentName={session.name} />
   }
 
-  return <StaffQueue />
+  const params = searchParams ? await searchParams : {}
+  const initialTicketId = typeof params.ticket === 'string' && params.ticket.trim() ? params.ticket.trim() : undefined
+
+  return <StaffQueue initialTicketId={initialTicketId} />
 }

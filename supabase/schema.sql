@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS complaints (
   voice_used BOOLEAN NOT NULL DEFAULT FALSE,
   image_data_url TEXT,
   image_name TEXT,
+  photo_evidence_review JSONB,
   accepted_by_staff BOOLEAN NOT NULL DEFAULT FALSE,
   info_requested BOOLEAN NOT NULL DEFAULT FALSE,
   info_request_prompt TEXT,
@@ -176,8 +177,10 @@ CREATE INDEX IF NOT EXISTS idx_escalations_complaint ON escalations(complaint_id
 CREATE INDEX IF NOT EXISTS idx_voice_sessions_student ON voice_sessions(student_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_voice_sessions_complaint ON voice_sessions(complaint_id);
 
--- Disable RLS for quick hackathon prototype OR enable open policy for server/anon access.
--- For production multi-tenant deployment, tighten RLS policies using Supabase Auth JWT claims.
+-- Enable Row Level Security across all tables.
+-- Direct browser-role (anon / authenticated) writes to complaints, complaint_updates,
+-- and notifications are blocked. All reads/writes flow through authorized Next.js API routes
+-- using SUPABASE_SERVICE_ROLE_KEY (which bypasses RLS on the server).
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE departments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE staff ENABLE ROW LEVEL SECURITY;
@@ -194,11 +197,18 @@ DECLARE
   t TEXT;
 BEGIN
   FOREACH t IN ARRAY ARRAY[
-    'users','departments','staff','complaint_categories','complaints',
-    'complaint_updates','notifications','feedback','escalations','voice_sessions'
+    'users','complaints','complaint_updates','notifications','feedback','escalations','voice_sessions'
   ]
   LOOP
     EXECUTE format('DROP POLICY IF EXISTS "allow_all_access" ON %I', t);
-    EXECUTE format('CREATE POLICY "allow_all_access" ON %I FOR ALL USING (true) WITH CHECK (true)', t);
+    EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON %I FROM anon, authenticated', t);
+    EXECUTE format('REVOKE SELECT ON %I FROM anon, authenticated', t);
+  END LOOP;
+
+  -- Catalog / non-sensitive reference tables remain server-managed; drop broad write policies too.
+  FOREACH t IN ARRAY ARRAY['departments','staff','complaint_categories']
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS "allow_all_access" ON %I', t);
+    EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON %I FROM anon, authenticated', t);
   END LOOP;
 END $$;

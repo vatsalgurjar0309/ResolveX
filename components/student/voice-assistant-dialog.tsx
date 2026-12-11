@@ -2,13 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowLeft,
   Camera,
   Check,
   CheckCircle2,
-  Clock,
   Keyboard,
   Loader2,
-  MapPin,
   Mic,
   PencilLine,
   PhoneOff,
@@ -17,14 +16,12 @@ import {
   Send,
   ShieldAlert,
   Square,
-  Trash2,
   Upload,
   Volume2,
   VolumeX,
-  XCircle,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { campusBuildings, type TriageAnalysis, type VoiceLanguage } from '@/lib/types'
+import { campusBuildings, type PhotoEvidenceAnalysis, type TriageAnalysis, type VoiceLanguage } from '@/lib/types'
 import type {
   IntelligenceDebugTrace,
   IntelligenceTicketAnalysis,
@@ -32,9 +29,25 @@ import type {
   VoiceIntakeApiResponse,
   VoiceTurn,
 } from '@/lib/intelligence/engine'
-import { PriorityLabel } from '@/components/cas-ui'
-import { ImageAssessmentPanel } from '@/components/student/image-assessment-panel'
-import { buildImageAssessmentReport } from '@/lib/intelligence/image-assessment'
+import { EmergencySecurityNotice, LocationPermissionHelp } from '@/components/student/verify-campus-location'
+import { SharedEvidenceReview, type SharedEvidenceState } from '@/components/student/shared-evidence-review'
+import { SharedComplaintConfirmation, SharedComplaintSuccess } from '@/components/student/shared-complaint-confirmation'
+import {
+  ApiActionError,
+  isLocationErrorCode,
+  mapServerLocationCodeToState,
+  requestFreshBrowserLocation,
+  type CampusLocationSample,
+  type LocationCheckState,
+} from '@/lib/campus-location'
+
+interface VoicePhotoEvidenceReview {
+  relevance: string
+  imageIntegrity: string
+  visibleObservations: string
+  reason: string
+  suggestedNextStep: string
+}
 
 type VoicePhase =
   | 'ready'
@@ -44,6 +57,7 @@ type VoicePhase =
   | 'thinking'
   | 'responding'
   | 'analyzing'
+  | 'photo_prompt'
   | 'generating'
   | 'review'
   | 'editing'
@@ -144,6 +158,8 @@ export function VoiceAssistantDialog({
     voiceUsed: boolean
     imageDataUrl?: string
     imageName?: string
+    evidenceReviewToken?: string
+    locationCheck: CampusLocationSample
     analysis: TriageAnalysis & { similarReportsCount?: number; estimatedImpactStudents?: number }
   }) => Promise<string | null>
   onCompletedTicket?: (complaintId: string) => void
@@ -155,6 +171,13 @@ export function VoiceAssistantDialog({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const recorderChunksRef = useRef<Blob[]>([])
   const recorderStreamRef = useRef<MediaStream | null>(null)
+  const recordingStartMsRef = useRef<number>(0)
+  const audioContextRef = useRef<AudioContext | null>(null)
+  const analyserRef = useRef<AnalyserNode | null>(null)
+  const meterStreamRef = useRef<MediaStream | null>(null)
+  const meterRafRef = useRef<number | null>(null)
+  const evidenceAbortRef = useRef<AbortController | null>(null)
+  const latestEvidenceSigRef = useRef<string>('')
   const imageInputRef = useRef<HTMLInputElement>(null)
   const voiceSessionIdRef = useRef<string>(`vs-${Date.now()}`)
 
@@ -165,6 +188,7 @@ export function VoiceAssistantDialog({
   const speechCloudBlockedRef = useRef(false)
   const startListeningFnRef = useRef<((autoTriggered?: boolean) => Promise<void>) | null>(null)
 
+  const [voiceStarted, setVoiceStarted] = useState(false)
   const [phase, setPhase] = useState<VoicePhase>('ready')
   const [callSeconds, setCallSeconds] = useState(0)
   const [voiceLang, setVoiceLang] = useState<VoiceLanguage>('en-IN')
@@ -175,9 +199,7 @@ export function VoiceAssistantDialog({
   const [error, setError] = useState<string | null>(null)
   const [typedReply, setTypedReply] = useState('')
   const [liveCaption, setLiveCaption] = useState('')
-  const [operatorPrompt, setOperatorPrompt] = useState(
-    'Hello, I am the ResolveX Campus Intelligence Engine. Tap the microphone when ready and describe your issue.',
-  )
+  const [operatorPrompt, setOperatorPrompt] = useState('What problem are you facing?')
   const [speaking, setSpeaking] = useState(false)
 
   // Dynamic Conversation Memory
@@ -189,10 +211,16 @@ export function VoiceAssistantDialog({
   const [analysis, setAnalysis] = useState<IntelligenceTicketAnalysis | null>(null)
   const [createdTicketId, setCreatedTicketId] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
-  const [bars, setBars] = useState<number[]>(() => Array.from({ length: 24 }, () => 16))
+  const [submitLocationState, setSubmitLocationState] = useState<LocationCheckState>('idle')
+  const [bars, setBars] = useState<number[]>(() => Array.from({ length: 24 }, () => 14))
   const [imageDataUrl, setImageDataUrl] = useState<string | undefined>()
   const [imageName, setImageName] = useState<string | undefined>()
   const [imageSizeBytes, setImageSizeBytes] = useState<number | undefined>()
+  const [photoChecking, setPhotoChecking] = useState(false)
+  const [photoReview, setPhotoReview] = useState<VoicePhotoEvidenceReview | null>(null)
+  const [photoReviewToken, setPhotoReviewToken] = useState<string | null>(null)
+  const [photoReviewError, setPhotoReviewError] = useState<string | null>(null)
+  const [photoReviewBypassed, setPhotoReviewBypassed] = useState(false)
 
   // Editable review state
   const [editTitle, setEditTitle] = useState('')
@@ -244,6 +272,75 @@ export function VoiceAssistantDialog({
     [history, collected, analysis, editTitle, editBuilding, emergencyDetected],
   )
 
+  const stopLiveAudioMeter = useCallback(() => {
+    if (meterRafRef.current !== null) {
+      cancelAnimationFrame(meterRafRef.current)
+      meterRafRef.current = null
+    }
+    analyserRef.current = null
+    if (audioContextRef.current) {
+      try {
+        void audioContextRef.current.close()
+      } catch {
+        // ignore close errors
+      }
+      audioContextRef.current = null
+    }
+    if (meterStreamRef.current) {
+      meterStreamRef.current.getTracks().forEach((t) => t.stop())
+      meterStreamRef.current = null
+    }
+  }, [])
+
+  const startLiveAudioMeter = useCallback(
+    async (existingStream?: MediaStream) => {
+      if (typeof window === 'undefined') return
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!AudioCtx || (!existingStream && !navigator.mediaDevices?.getUserMedia)) return
+
+      stopLiveAudioMeter()
+      try {
+        const stream =
+          existingStream ??
+          (await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          }))
+        if (!existingStream) {
+          meterStreamRef.current = stream
+        }
+        const ctx = new AudioCtx()
+        audioContextRef.current = ctx
+        const source = ctx.createMediaStreamSource(stream)
+        const analyser = ctx.createAnalyser()
+        analyser.fftSize = 64
+        analyser.smoothingTimeConstant = 0.65
+        source.connect(analyser)
+        analyserRef.current = analyser
+
+        const bins = new Uint8Array(analyser.frequencyBinCount)
+        let lastUpdate = 0
+        const sample = (now: number) => {
+          if (!analyserRef.current) return
+          if (now - lastUpdate >= 65) {
+            lastUpdate = now
+            analyser.getByteFrequencyData(bins)
+            setBars(
+              Array.from({ length: 24 }, (_, idx) => {
+                const val = bins[idx % bins.length] ?? 0
+                return Math.max(12, Math.min(96, 12 + Math.round((val / 255) * 84)))
+              }),
+            )
+          }
+          meterRafRef.current = requestAnimationFrame(sample)
+        }
+        meterRafRef.current = requestAnimationFrame(sample)
+      } catch {
+        // Microphone meter optional if browser blocks extra stream
+      }
+    },
+    [stopLiveAudioMeter],
+  )
+
   const stopSpeechHardware = useCallback(() => {
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current)
@@ -253,6 +350,7 @@ export function VoiceAssistantDialog({
       clearTimeout(retryTimerRef.current)
       retryTimerRef.current = null
     }
+    stopLiveAudioMeter()
     const rec = recognitionRef.current
     recognitionRef.current = null
     if (rec) {
@@ -278,7 +376,7 @@ export function VoiceAssistantDialog({
       recorderStreamRef.current = null
     }
     setRecordingClip(false)
-  }, [])
+  }, [stopLiveAudioMeter])
 
   const speakOperatorLine = useCallback(
     (line: string, langHint: string | undefined, shouldAutoListenAfter: boolean) => {
@@ -332,10 +430,14 @@ export function VoiceAssistantDialog({
     networkRetryCountRef.current = 0
     speechCloudBlockedRef.current = false
     voiceSessionIdRef.current = `vs-${Date.now()}-${Math.floor(Math.random() * 1000)}`
+    evidenceAbortRef.current?.abort()
+    evidenceAbortRef.current = null
+    latestEvidenceSigRef.current = ''
     stopSpeechHardware()
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel()
     }
+    setVoiceStarted(false)
     setPhase('ready')
     setCallSeconds(0)
     setTextInputMode(false)
@@ -343,9 +445,7 @@ export function VoiceAssistantDialog({
     setError(null)
     setLiveCaption('')
     setTypedReply('')
-    setOperatorPrompt(
-      'Hello, I am the ResolveX Campus Intelligence Engine. Tap the microphone when ready and describe your issue.',
-    )
+    setOperatorPrompt('What problem are you facing?')
     setSpeaking(false)
     setHistory([])
     setCollected({})
@@ -358,6 +458,16 @@ export function VoiceAssistantDialog({
     setImageDataUrl(undefined)
     setImageName(undefined)
     setImageSizeBytes(undefined)
+    setPhotoChecking(false)
+    setPhotoReview(null)
+    setPhotoReviewToken(null)
+    setPhotoReviewError(null)
+    setPhotoReviewBypassed(false)
+    setEditTitle('')
+    setEditBuilding(campusBuildings[0])
+    setEditSpot('')
+    setEditDetails('')
+    setEditEmergency(false)
   }, [stopSpeechHardware])
 
   useEffect(() => {
@@ -391,31 +501,24 @@ export function VoiceAssistantDialog({
 
   useEffect(() => {
     if (!open) return
+    // When live mic meter is running, AnalyserNode drives bars directly.
+    if ((phase === 'listening' || recordingClip) && analyserRef.current) {
+      return
+    }
     let tick = 0
-    const activeWave =
-      phase === 'listening' ||
-      phase === 'processing' ||
-      phase === 'transcribing' ||
-      phase === 'thinking' ||
-      phase === 'responding' ||
-      phase === 'analyzing' ||
-      phase === 'generating' ||
-      recordingClip ||
-      speaking
+    const activeWave = phase === 'responding' || speaking || phase === 'analyzing' || phase === 'generating'
     const id = setInterval(() => {
-      tick += 0.36
-      const hasSpeechWords = liveCaption.trim().length > 0
+      tick += 0.32
       setBars(
         Array.from({ length: 24 }, (_, idx) => {
-          if (!activeWave) return 14 + Math.round(Math.sin(tick * 0.5 + idx * 0.4) * 5)
-          const amplitude =
-            phase === 'listening' || recordingClip ? (hasSpeechWords ? 46 : 26) : phase === 'responding' || speaking ? 34 : 28
-          return 16 + Math.round(Math.abs(Math.sin(tick + idx * 0.52)) * amplitude)
+          if (!activeWave) return 14
+          const amplitude = phase === 'responding' || speaking ? 26 : 18
+          return 14 + Math.round(Math.abs(Math.sin(tick + idx * 0.5)) * amplitude)
         }),
       )
-    }, 85)
+    }, 95)
     return () => clearInterval(id)
-  }, [open, phase, speaking, recordingClip, liveCaption])
+  }, [open, phase, speaking, recordingClip])
 
   const submitStudentUtterance = useCallback(
     async (rawText: string) => {
@@ -471,27 +574,46 @@ export function VoiceAssistantDialog({
         setEmergencySignals(data.emergencySignals ?? [])
         setOperatorPrompt(data.nextQuestion)
 
+        // Keep the live editable Report Draft synchronized as details arrive
+        setEditTitle(data.collected.title || data.collected.issueSummary || cleaned)
+        if (data.collected.building) setEditBuilding(data.collected.building)
+        setEditSpot(data.collected.exactSpot || '')
+        setEditDetails(data.collected.rawDetails || cleaned)
+        setEditEmergency(Boolean(data.emergencyDetected || data.analysis?.isEmergency))
+
+        // Invalidate any prior photo evidence token when draft text/location changes
+        evidenceAbortRef.current?.abort()
+        latestEvidenceSigRef.current = ''
+        setPhotoReview(null)
+        setPhotoReviewToken(null)
+        setPhotoReviewError(null)
+        setPhotoReviewBypassed(false)
+
         if (data.status === 'ready_for_review' && data.analysis) {
           setPhase('analyzing')
           speakOperatorLine(data.nextQuestion, voiceLang, false)
           setAnalysisStepIdx(1)
-          await new Promise((r) => setTimeout(r, 300))
+          await new Promise((r) => setTimeout(r, 260))
           setAnalysisStepIdx(2)
-          await new Promise((r) => setTimeout(r, 300))
+          await new Promise((r) => setTimeout(r, 260))
           setAnalysisStepIdx(3)
-          await new Promise((r) => setTimeout(r, 300))
+          await new Promise((r) => setTimeout(r, 260))
           setPhase('generating')
           setAnalysisStepIdx(4)
-          await new Promise((r) => setTimeout(r, 380))
+          await new Promise((r) => setTimeout(r, 320))
 
           setAnalysis(data.analysis)
-          setEditTitle(data.collected.title || data.collected.issueSummary || cleaned)
-          setEditBuilding(data.collected.building || campusBuildings[0])
-          setEditSpot(data.collected.exactSpot || '')
-          setEditDetails(data.collected.rawDetails || cleaned)
-          setEditEmergency(Boolean(data.emergencyDetected || data.analysis.isEmergency))
           setLiveCaption('')
-          setPhase('review')
+
+          const isUrgent = Boolean(data.emergencyDetected || data.analysis.isEmergency)
+          if (isUrgent) {
+            // Never delay an emergency report with an optional photo prompt
+            setPhase('review')
+          } else {
+            setPhase('photo_prompt')
+            setOperatorPrompt('Would you like to add a photo?')
+            speakOperatorLine('Would you like to add a photo?', voiceLang, false)
+          }
 
           void persistVoiceSession('pending_review', null, nextHistory, data.collected, data.analysis)
         } else {
@@ -580,6 +702,7 @@ export function VoiceAssistantDialog({
         networkRetryCountRef.current = 0
         setPhase('listening')
         setStatusNotice(null)
+        void startLiveAudioMeter()
       }
 
       rec.onspeechstart = () => {
@@ -797,11 +920,115 @@ export function VoiceAssistantDialog({
     void handleToggleListening(false)
   }
 
+  const handleStartVoiceReport = useCallback(async () => {
+    setVoiceStarted(true)
+    setError(null)
+    setStatusNotice(null)
+    setOperatorPrompt('What problem are you facing?')
+
+    const micCheck = await verifyMicrophonePermission()
+    if (!micCheck.ok) {
+      setTextInputMode(true)
+      setStatusNotice(micCheck.errorMsg ?? 'Microphone unavailable — use Text Input Mode or Record Clip below.')
+      speakOperatorLine('What problem are you facing?', voiceLang, false)
+      return
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionInstance
+      webkitSpeechRecognition?: new () => SpeechRecognitionInstance
+    }
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition
+    if (!SpeechRec || speechCloudBlockedRef.current) {
+      setTextInputMode(true)
+      setStatusNotice('Live speech recognition is unsupported in this browser. Use Record Clip or type below.')
+      speakOperatorLine('What problem are you facing?', voiceLang, false)
+      return
+    }
+
+    speakOperatorLine('What problem are you facing?', voiceLang, true)
+  }, [verifyMicrophonePermission, speakOperatorLine, voiceLang])
+
+  const normalizeEvidenceDraft = useCallback(() => {
+    const building = collected.building || editBuilding || campusBuildings[0]
+    const location = collected.locationCombined || (editSpot.trim() ? `${building} · ${editSpot.trim()}` : building)
+    const title = (collected.title || collected.issueSummary || editTitle || 'Campus issue reported by voice').trim()
+    const description = (collected.rawDetails || editDetails || title).trim()
+    return { title, description, location, building }
+  }, [collected, editBuilding, editSpot, editTitle, editDetails])
+
+  const invalidatePhotoReview = useCallback(() => {
+    evidenceAbortRef.current?.abort()
+    evidenceAbortRef.current = null
+    latestEvidenceSigRef.current = ''
+    setPhotoChecking(false)
+    setPhotoReview(null)
+    setPhotoReviewToken(null)
+    setPhotoReviewError(null)
+    setPhotoReviewBypassed(false)
+  }, [])
+
+  const runVoicePhotoAnalysis = useCallback(
+    async (dataUrl: string) => {
+      const draft = normalizeEvidenceDraft()
+      const sig = `${dataUrl.slice(0, 64)}:${dataUrl.length}|${draft.title}|${draft.description}|${draft.location}|${draft.building}`
+      latestEvidenceSigRef.current = sig
+      evidenceAbortRef.current?.abort()
+      const controller = new AbortController()
+      evidenceAbortRef.current = controller
+
+      setPhotoChecking(true)
+      setPhotoReview(null)
+      setPhotoReviewToken(null)
+      setPhotoReviewError(null)
+      setPhotoReviewBypassed(false)
+
+      try {
+        const res = await fetch('/api/campus/evidence/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            imageDataUrl: dataUrl,
+            title: draft.title,
+            description: draft.description,
+            location: draft.location,
+            building: draft.building,
+          }),
+        })
+        const json = (await res.json()) as {
+          ok?: boolean
+          review?: VoicePhotoEvidenceReview
+          reviewToken?: string
+          error?: string
+        }
+        if (latestEvidenceSigRef.current !== sig) return
+        if (!res.ok || !json.ok || !json.review || !json.reviewToken) {
+          setPhotoReviewError(
+            json.error ?? 'AI photo review is unavailable. Your photo will be sent to staff when you submit.',
+          )
+          return
+        }
+        setPhotoReview(json.review)
+        setPhotoReviewToken(json.reviewToken)
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || latestEvidenceSigRef.current !== sig) return
+        setPhotoReviewError('AI photo review is unavailable. Your photo will be sent to staff when you submit.')
+      } finally {
+        if (latestEvidenceSigRef.current === sig) {
+          setPhotoChecking(false)
+        }
+      }
+    },
+    [normalizeEvidenceDraft],
+  )
+
   async function handleToggleClipRecording() {
     if (recordingClip && mediaRecorderRef.current) {
       debugVoice('clip:stop')
       mediaRecorderRef.current.stop()
       setRecordingClip(false)
+      stopLiveAudioMeter()
       return
     }
 
@@ -815,6 +1042,7 @@ export function VoiceAssistantDialog({
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
       recorderStreamRef.current = stream
       recorderChunksRef.current = []
+      recordingStartMsRef.current = Date.now()
       const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4'
       const recorder = new MediaRecorder(stream, { mimeType })
 
@@ -823,6 +1051,8 @@ export function VoiceAssistantDialog({
       }
 
       recorder.onstop = async () => {
+        const durationSeconds = Math.max(1, Math.min(45, Math.round((Date.now() - recordingStartMsRef.current) / 1000)))
+        stopLiveAudioMeter()
         stream.getTracks().forEach((t) => t.stop())
         recorderStreamRef.current = null
         setRecordingClip(false)
@@ -831,7 +1061,7 @@ export function VoiceAssistantDialog({
         if (blob.size < 400) return
 
         setPhase('transcribing')
-        debugVoice('clip:uploading', { size: blob.size, mimeType })
+        debugVoice('clip:uploading', { size: blob.size, mimeType, durationSeconds })
         try {
           const base64 = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader()
@@ -846,10 +1076,10 @@ export function VoiceAssistantDialog({
           const res = await fetch('/api/voice-transcribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ audioBase64: base64, mimeType }),
+            body: JSON.stringify({ audioBase64: base64, mimeType, durationSeconds, languageHint: voiceLang }),
           })
           const json = (await res.json()) as { ok: boolean; transcript?: string; error?: string }
-          debugVoice('clip:transcribeResult', json)
+          debugVoice('clip:transcribeResult', { ok: json.ok, hasTranscript: Boolean(json.transcript) })
           if (res.ok && json.ok && json.transcript) {
             await submitStudentUtterance(json.transcript)
           } else {
@@ -865,7 +1095,8 @@ export function VoiceAssistantDialog({
       mediaRecorderRef.current = recorder
       recorder.start()
       setRecordingClip(true)
-      setStatusNotice('Recording voice clip... Tap Stop Clip when finished.')
+      void startLiveAudioMeter(stream)
+      setStatusNotice('Recording audio clip... Tap Stop Recording when finished.')
       debugVoice('clip:started')
     } catch (err) {
       debugVoice('clip:error', err)
@@ -926,7 +1157,11 @@ export function VoiceAssistantDialog({
       setAnalysis(nextAnalysis)
       setCollected(updatedCollected)
       setEmergencyDetected(Boolean(editEmergency || nextAnalysis.isEmergency))
+      invalidatePhotoReview()
       setPhase('review')
+      if (imageDataUrl) {
+        void runVoicePhotoAnalysis(imageDataUrl)
+      }
       void persistVoiceSession('pending_review', null, history, updatedCollected, nextAnalysis)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save edits via Resolvex Campus Intelligence Engine.')
@@ -938,6 +1173,10 @@ export function VoiceAssistantDialog({
   function handleDraftImageUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setError('Only JPEG, PNG, or WebP images are supported.')
+      return
+    }
     if (file.size > 2 * 1024 * 1024) {
       setError('Image must be under 2 MB.')
       return
@@ -945,25 +1184,35 @@ export function VoiceAssistantDialog({
     const reader = new FileReader()
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        setImageDataUrl(reader.result)
+        const dataUrl = reader.result
+        setImageDataUrl(dataUrl)
         setImageName(file.name)
         setImageSizeBytes(file.size)
         setError(null)
+        void runVoicePhotoAnalysis(dataUrl)
       }
     }
     reader.readAsDataURL(file)
   }
 
   async function handleFinalSubmit() {
-    if (!analysis) return
+    if (!analysis || submitting) return
     setSubmitting(true)
+    setError(null)
+    setSubmitLocationState('checking')
     setPhase('generating')
     setAnalysisStepIdx(4)
     try {
-      const building = collected.building || editBuilding || campusBuildings[0]
-      const location = collected.locationCombined || (editSpot ? `${building} · ${editSpot}` : building)
-      const title = collected.title || collected.issueSummary || editTitle || 'Campus issue reported by voice'
-      const description = collected.rawDetails || editDetails || title
+      const locResult = await requestFreshBrowserLocation()
+      if (!locResult.ok) {
+        setSubmitLocationState(locResult.state)
+        setError(locResult.error)
+        setPhase('review')
+        return
+      }
+
+      setSubmitLocationState('on_campus')
+      const { title, description, location, building } = normalizeEvidenceDraft()
 
       const id = await onSubmitComplaint({
         title,
@@ -974,15 +1223,26 @@ export function VoiceAssistantDialog({
         voiceUsed: true,
         imageDataUrl,
         imageName,
+        evidenceReviewToken: photoReviewToken ?? undefined,
+        locationCheck: locResult.sample,
         analysis,
       })
 
+      if (!id) {
+        throw new Error('Complaint submission did not return a confirmed ticket ID.')
+      }
+
       await persistVoiceSession('confirmed', id, history, collected, analysis)
 
-      setCreatedTicketId(id ?? 'Logged')
+      setCreatedTicketId(id)
       setPhase('submitted')
       speakOperatorLine(`Ticket confirmed and dispatched to ${analysis.displayDepartment ?? analysis.department}.`, voiceLang, false)
     } catch (err) {
+      if (err instanceof ApiActionError && isLocationErrorCode(err.code)) {
+        setSubmitLocationState(mapServerLocationCodeToState(err.code))
+      } else {
+        setSubmitLocationState('service_error')
+      }
       setError(err instanceof Error ? err.message : 'Could not submit complaint.')
       setPhase('review')
     } finally {
@@ -997,29 +1257,36 @@ export function VoiceAssistantDialog({
 
   function handleEndCall() {
     resetSession()
+    if (dialogRef.current?.open) {
+      dialogRef.current.close()
+    }
     onClose()
   }
 
   const stateBadgeLabel =
-    phase === 'listening'
-      ? 'Listening...'
-      : phase === 'processing'
-        ? 'Processing...'
-        : phase === 'transcribing'
-          ? 'Transcribing...'
-          : phase === 'thinking'
-            ? 'Thinking...'
+    recordingClip
+      ? 'Recording'
+      : phase === 'listening'
+        ? 'Listening'
+        : phase === 'processing' || phase === 'thinking'
+          ? 'Processing'
+          : phase === 'transcribing'
+            ? 'Transcribing'
             : phase === 'responding'
-              ? 'AI Response...'
-              : phase === 'analyzing'
-                ? 'Analyzing...'
-                : phase === 'generating'
-                  ? 'Generating Ticket'
-                  : phase === 'review' || phase === 'editing'
-                    ? 'Ready for Review'
-                    : phase === 'submitted'
-                      ? 'Ticket Dispatched'
-                      : 'Operator Connected'
+              ? 'Speaking'
+              : phase === 'photo_prompt'
+                ? photoChecking
+                  ? 'Checking Photo'
+                  : 'Photo Evidence'
+                : phase === 'analyzing'
+                  ? 'Processing'
+                  : phase === 'generating'
+                    ? 'Submitting'
+                    : phase === 'review' || phase === 'editing'
+                      ? 'Review'
+                      : phase === 'submitted'
+                        ? 'Submitted'
+                        : 'Ready'
 
   const isCallProcessing =
     phase === 'processing' || phase === 'transcribing' || phase === 'thinking' || phase === 'analyzing' || phase === 'generating'
@@ -1041,44 +1308,59 @@ export function VoiceAssistantDialog({
     return facts
   }, [collected])
 
+  const sharedEvidenceState: SharedEvidenceState = photoChecking
+    ? { status: 'checking' }
+    : photoReview
+      ? { status: 'ready', review: photoReview as PhotoEvidenceAnalysis, token: photoReviewToken ?? undefined }
+      : photoReviewError
+        ? { status: 'error', message: photoReviewError }
+        : photoReviewBypassed
+          ? { status: 'error', message: 'AI photo review skipped — attachment will be sent for staff review.' }
+          : { status: 'idle' }
+
+  const isListeningVisual = phase === 'listening' || recordingClip
+
   return (
     <dialog
       ref={dialogRef}
+      aria-label="Talk to ResolveX"
       onCancel={(e) => {
         e.preventDefault()
         handleEndCall()
       }}
-      className="m-auto max-h-[94dvh] w-[min(46rem,calc(100vw-1.25rem))] overflow-y-auto rounded-[2rem] bg-background p-0 text-foreground shadow-[0_32px_90px_-20px_rgba(19,38,56,0.45)] backdrop:bg-[#132638]/55"
+      className="m-auto max-h-[94dvh] w-[min(50rem,calc(100vw-1rem))] overflow-y-auto rounded-2xl border border-[#303C32] bg-[#111714] p-0 font-[family-name:var(--font-geist-sans)] text-[#F5F5ED] shadow-[0_28px_80px_-20px_rgba(0,0,0,0.85)] backdrop:bg-black/70"
     >
-      {/* Top Operator Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-surface/55 px-6 py-4 sm:px-8">
-        <div className="flex items-center gap-3">
-          <span className="relative flex size-2.5">
-            {phase !== 'submitted' && (
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-copper/60" />
-            )}
-            <span
-              className={cn(
-                'relative inline-flex size-2.5 rounded-full',
-                emergencyDetected ? 'bg-danger' : 'bg-copper',
-              )}
-            />
-          </span>
+      {/* Compact Header */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#303C32] bg-[#0A100D] px-5 py-3.5 sm:px-6">
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              if (phase === 'editing') setPhase('review')
+              else if (phase === 'review' && !emergencyDetected) setPhase('photo_prompt')
+              else handleEndCall()
+            }}
+            aria-label="Back"
+            className="flex size-8 items-center justify-center rounded-lg border border-[#303C32] bg-[#19211C] text-[#A3ACA5] transition-colors hover:text-[#F5F5ED]"
+          >
+            <ArrowLeft className="size-4" aria-hidden />
+          </button>
           <div>
-            <p className="text-[11px] font-semibold tracking-[0.18em] text-copper uppercase">
-              ResolveX Campus Intelligence Engine
-            </p>
-            <p className="text-xs text-muted-foreground tabular-nums">
-              {textInputMode ? 'Text Input Mode' : 'Voice Call Active'} · {formatDuration(callSeconds)}
+            <h2 className="text-sm font-bold tracking-tight text-[#F5F5ED]">
+              Talk to Resolve<span className="text-[#D5F64A]">X</span>
+            </h2>
+            <p className="font-mono text-[11px] text-[#A3ACA5] tabular-nums">
+              {voiceLang === 'hi-IN' ? 'हिन्दी / Hinglish' : 'English'} · {formatDuration(callSeconds)}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          <div className="flex rounded-xl bg-card p-1 shadow-sm" role="group" aria-label="Voice language">
+          {/* Segmented Language Selector */}
+          <div className="flex rounded-xl border border-[#303C32] bg-[#19211C] p-0.5" role="group" aria-label="Voice language">
             {(
               [
-                { id: 'en-IN', label: 'EN / Hinglish' },
+                { id: 'en-IN', label: 'English' },
                 { id: 'hi-IN', label: 'हिन्दी' },
               ] as const
             ).map((l) => (
@@ -1088,7 +1370,7 @@ export function VoiceAssistantDialog({
                 onClick={() => setVoiceLang(l.id)}
                 className={cn(
                   'rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors',
-                  voiceLang === l.id ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground',
+                  voiceLang === l.id ? 'bg-[#D5F64A] text-[#111714]' : 'text-[#A3ACA5] hover:text-[#F5F5ED]',
                 )}
               >
                 {l.label}
@@ -1106,50 +1388,56 @@ export function VoiceAssistantDialog({
                 setSpeaking(false)
               }
             }}
-            aria-label={audioEnabled ? 'Mute voice operator audio' : 'Unmute voice operator audio'}
-            className="flex size-9 items-center justify-center rounded-xl bg-card text-muted-foreground shadow-sm transition-colors hover:text-foreground"
+            aria-label={audioEnabled ? 'Mute voice output' : 'Unmute voice output'}
+            className="flex size-9 items-center justify-center rounded-xl border border-[#303C32] bg-[#19211C] text-[#A3ACA5] transition-colors hover:text-[#F5F5ED]"
           >
-            {audioEnabled ? <Volume2 className="size-4 text-copper" aria-hidden /> : <VolumeX className="size-4" aria-hidden />}
+            {audioEnabled ? <Volume2 className="size-4 text-[#D5F64A]" aria-hidden /> : <VolumeX className="size-4" aria-hidden />}
           </button>
 
           <button
             type="button"
             onClick={handleEndCall}
-            aria-label="End voice call"
-            className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-danger-soft px-3 text-xs font-semibold text-danger transition-colors hover:bg-danger hover:text-white"
+            aria-label="End call"
+            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#F87171]/35 bg-[#F87171]/12 px-3 text-xs font-semibold text-[#F87171] transition-colors hover:bg-[#F87171]/25"
           >
             <PhoneOff className="size-3.5" aria-hidden />
-            <span className="hidden sm:inline">End Call</span>
+            <span className="hidden sm:inline">End call</span>
           </button>
         </div>
-      </div>
+      </header>
 
-      <div className="p-6 sm:p-10">
+      <div className="p-5 sm:p-7">
         {emergencyDetected && phase !== 'submitted' && (
-          <div className="mb-6 flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-danger-soft/85 px-5 py-3 text-xs text-danger">
-            <span className="flex items-center gap-2 font-semibold">
-              <ShieldAlert className="size-4 shrink-0" aria-hidden />
-              Critical Hazard Detected · Immediate Emergency Escalation
-            </span>
-            <span className="rounded-full bg-white/80 px-2.5 py-0.5 font-medium">
-              {emergencySignals.join(', ') || 'Safety Critical'}
-            </span>
+          <div className="mb-5 flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#F87171]/35 bg-[#F87171]/10 px-4 py-2.5 text-xs text-[#F87171]">
+              <span className="flex items-center gap-2 font-semibold">
+                <ShieldAlert className="size-4 shrink-0" aria-hidden />
+                Emergency hazard detected · Immediate escalation
+              </span>
+              <span className="rounded-full bg-[#19211C] px-2.5 py-0.5 text-[11px] font-medium">
+                {emergencySignals.join(', ') || 'Safety Critical'}
+              </span>
+            </div>
+            <EmergencySecurityNotice />
           </div>
         )}
 
         {error && (
-          <div className="mb-5 rounded-2xl bg-danger-soft/75 px-5 py-3.5 text-xs leading-relaxed text-danger">
-            {error}
+          <div className="mb-5 flex flex-col gap-2">
+            <div role="alert" className="rounded-xl border border-[#F87171]/35 bg-[#F87171]/10 px-4 py-3 text-xs text-[#F87171]">
+              {error}
+            </div>
+            {submitLocationState === 'permission_blocked' && <LocationPermissionHelp />}
           </div>
         )}
 
         {statusNotice && !error && (
-          <div className="mb-5 rounded-2xl bg-accent-soft/60 px-5 py-3 text-xs leading-relaxed text-foreground">
+          <div className="mb-5 rounded-xl border border-[#303C32] bg-[#19211C] px-4 py-2.5 text-xs text-[#A3ACA5]">
             {statusNotice}
           </div>
         )}
 
-        {/* VOICE-FIRST CALL STAGE */}
+        {/* VOICE WORKSPACE STAGE */}
         {(phase === 'ready' ||
           phase === 'listening' ||
           phase === 'processing' ||
@@ -1158,73 +1446,69 @@ export function VoiceAssistantDialog({
           phase === 'responding' ||
           phase === 'analyzing' ||
           phase === 'generating') && (
-          <div className="flex flex-col items-center text-center">
-            <div
-              className={cn(
-                'inline-flex items-center gap-2 rounded-full px-4 py-1.5 text-xs font-semibold tracking-wide transition-all duration-300',
-                phase === 'listening' || recordingClip
-                  ? 'bg-accent-soft text-copper'
-                  : phase === 'analyzing' || phase === 'generating'
-                    ? 'bg-primary text-primary-foreground'
-                    : 'bg-surface text-navy',
+          <div className="flex flex-col items-center gap-5 text-center">
+            {/* Real-Time Voice Activity State Pill */}
+            <div className="inline-flex items-center gap-2 rounded-full border border-[#303C32] bg-[#19211C] px-3.5 py-1.5 text-xs font-semibold">
+              {isCallProcessing ? (
+                <Loader2 className="size-3.5 animate-spin text-[#D5F64A]" aria-hidden />
+              ) : (
+                <span
+                  className={cn(
+                    'size-2 rounded-full',
+                    isListeningVisual
+                      ? 'animate-pulse bg-[#65D98B]'
+                      : phase === 'responding' || speaking
+                        ? 'animate-pulse bg-[#D5F64A]'
+                        : 'bg-[#A3ACA5]',
+                  )}
+                />
               )}
-            >
-              {isCallProcessing && <Loader2 className="size-3.5 animate-spin" aria-hidden />}
-              {(phase === 'listening' || recordingClip) && (
-                <span className="size-2 animate-pulse rounded-full bg-copper" />
-              )}
-              {phase === 'responding' && <Radio className="size-3.5 animate-pulse text-copper" aria-hidden />}
-              <span>{recordingClip ? 'Recording Clip...' : stateBadgeLabel}</span>
+              <span className="text-[#F5F5ED]">
+                {recordingClip
+                  ? 'Recording...'
+                  : phase === 'listening'
+                    ? 'Listening...'
+                    : phase === 'responding'
+                      ? 'Speaking...'
+                      : stateBadgeLabel}
+              </span>
             </div>
 
-            {/* Harmonic Acoustic Visualizer */}
-            <div className="relative my-7 flex h-32 w-full max-w-sm items-center justify-center">
-              <div
-                aria-hidden
-                className={cn(
-                  'absolute size-28 rounded-full transition-all duration-700',
-                  phase === 'listening' || recordingClip
-                    ? 'scale-110 bg-copper/12'
-                    : isCallProcessing
-                      ? 'scale-105 bg-primary/8'
-                      : 'scale-95 bg-surface',
-                )}
-              />
-              <div aria-hidden className="relative flex h-20 items-center justify-center gap-1 rounded-3xl px-4">
-                {bars.map((heightPct, i) => (
-                  <span
-                    key={i}
-                    className={cn(
-                      'w-1 rounded-full transition-all duration-100',
-                      phase === 'listening' || recordingClip
-                        ? 'bg-copper'
-                        : phase === 'analyzing' || phase === 'generating'
-                          ? 'bg-navy'
-                          : phase === 'responding' || speaking
-                            ? 'bg-copper/85'
-                            : 'bg-primary/35',
-                    )}
-                    style={{ height: `${heightPct}%` }}
-                  />
-                ))}
-              </div>
+            {/* Compact Horizontal Lime Waveform */}
+            <div aria-hidden className="flex h-14 w-full max-w-sm items-center justify-center gap-1 px-4">
+              {bars.map((heightPct, i) => (
+                <span
+                  key={i}
+                  className={cn(
+                    'w-1 rounded-full transition-all duration-100',
+                    isListeningVisual || phase === 'responding' || speaking
+                      ? 'bg-[#D5F64A]'
+                      : 'bg-[#303C32]',
+                  )}
+                  style={{ height: `${Math.max(12, Math.min(92, heightPct))}%` }}
+                />
+              ))}
             </div>
 
             {phase === 'analyzing' || phase === 'generating' ? (
-              <div className="w-full max-w-md rounded-3xl bg-surface/55 p-6 text-left">
-                <p className="mb-4 text-[11px] font-semibold tracking-[0.16em] text-copper uppercase">
-                  {phase === 'generating' ? 'Generating Ticket' : 'Analyzing...'}
+              <div className="w-full max-w-md rounded-2xl border border-[#303C32] bg-[#19211C] p-5 text-left">
+                <p className="mb-3 text-[11px] font-bold tracking-wider text-[#D5F64A] uppercase">
+                  {phase === 'generating' ? 'Submitting Ticket' : 'Analyzing Complaint'}
                 </p>
-                <ol className="flex flex-col gap-3">
+                <ol className="flex flex-col gap-2.5">
                   {ANALYSIS_STAGES.map((stageLabel, idx) => {
                     const done = analysisStepIdx > idx + 1 || (phase === 'generating' && idx <= 2)
                     const active = analysisStepIdx === idx + 1
                     return (
-                      <li key={stageLabel} className="flex items-center gap-3 text-xs">
+                      <li key={stageLabel} className="flex items-center gap-2.5 text-xs">
                         <span
                           className={cn(
-                            'flex size-5 shrink-0 items-center justify-center rounded-full transition-colors',
-                            done ? 'bg-success text-white' : active ? 'bg-copper text-white' : 'bg-card text-muted-foreground',
+                            'flex size-5 shrink-0 items-center justify-center rounded-full',
+                            done
+                              ? 'bg-[#65D98B] text-[#111714]'
+                              : active
+                                ? 'bg-[#D5F64A] text-[#111714]'
+                                : 'border border-[#303C32] bg-[#111714] text-[#A3ACA5]',
                           )}
                         >
                           {done ? (
@@ -1232,10 +1516,10 @@ export function VoiceAssistantDialog({
                           ) : active ? (
                             <Loader2 className="size-3 animate-spin" aria-hidden />
                           ) : (
-                            <span className="size-1.5 rounded-full bg-muted-foreground/40" />
+                            <span className="size-1 rounded-full bg-[#A3ACA5]" />
                           )}
                         </span>
-                        <span className={cn('font-medium', !done && !active && 'text-muted-foreground')}>
+                        <span className={cn('font-medium', done || active ? 'text-[#F5F5ED]' : 'text-[#A3ACA5]')}>
                           {stageLabel}
                         </span>
                       </li>
@@ -1244,128 +1528,165 @@ export function VoiceAssistantDialog({
                 </ol>
               </div>
             ) : (
-              <div className="flex max-w-lg flex-col items-center gap-3">
-                <h2 className="font-serif text-2xl font-semibold leading-snug tracking-tight text-pretty text-foreground sm:text-[1.65rem]">
-                  &ldquo;{operatorPrompt}&rdquo;
-                </h2>
+              <div className="w-full max-w-xl space-y-3">
+                {/* Current Assistant Question */}
+                <h3 className="text-xl font-bold tracking-tight text-[#F5F5ED] sm:text-2xl">
+                  {operatorPrompt}
+                </h3>
 
-                {liveCaption && (
-                  <p className="mt-1 rounded-2xl bg-surface/75 px-5 py-2.5 text-sm leading-relaxed text-foreground">
-                    <span className="mr-2 text-[11px] font-semibold tracking-wider text-copper uppercase">
-                      Live Transcript:
-                    </span>
-                    {liveCaption}
-                  </p>
+                {/* Live Transcript Panel (Provisional + Confirmed History) */}
+                {(liveCaption || history.length > 0) && (
+                  <div className="rounded-xl border border-[#303C32] bg-[#19211C] p-3.5 text-left">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold tracking-wider text-[#A3ACA5] uppercase">
+                        Live transcript
+                      </span>
+                      {history.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setTextInputMode(true)}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#D5F64A] hover:underline"
+                        >
+                          <PencilLine className="size-3" aria-hidden />
+                          Edit
+                        </button>
+                      )}
+                    </div>
+
+                    {liveCaption && (
+                      <p className="mt-1.5 text-sm font-medium text-[#D5F64A]">
+                        {liveCaption}
+                        <span className="ml-2 text-[10px] font-normal text-[#A3ACA5]">(provisional)</span>
+                      </p>
+                    )}
+
+                    {history.length > 0 && (
+                      <div className="mt-2 max-h-24 space-y-1 overflow-y-auto border-t border-[#303C32]/70 pt-2 text-xs">
+                        {history.slice(-4).map((turn, i) => (
+                          <p key={i} className={turn.speaker === 'student' ? 'text-[#F5F5ED]' : 'text-[#A3ACA5]'}>
+                            <strong className="font-semibold">
+                              {turn.speaker === 'student' ? 'You: ' : 'ResolveX: '}
+                            </strong>
+                            {turn.text}
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             )}
 
-            {/* Dynamic Conversation Memory Pills */}
-            {memoryFacts.length > 0 && (
-              <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-                {memoryFacts.map((f) => (
-                  <span
-                    key={f.label}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-surface/70 px-3 py-1 text-[11px]"
-                  >
-                    <span className="font-semibold text-copper">{f.label}:</span>
-                    <span className="max-w-[13rem] truncate font-medium text-foreground">{f.value}</span>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {/* Controls: Mic, Stop, Retry, Fallback Mode */}
-            {!isCallProcessing && (
-              <div className="mt-7 flex w-full flex-col items-center gap-4">
+            {/* Explicit Start Voice Report Gate */}
+            {!voiceStarted && phase === 'ready' && history.length === 0 && !isCallProcessing && (
+              <div className="flex flex-col items-center gap-2.5 pt-1">
                 <div className="flex flex-wrap items-center justify-center gap-3">
                   <button
                     type="button"
-                    onClick={() => void handleToggleListening(false)}
-                    aria-label={phase === 'listening' ? 'Submit spoken reply' : 'Start speaking'}
+                    onClick={() => void handleStartVoiceReport()}
+                    className="inline-flex h-11 items-center gap-2 rounded-full bg-[#D5F64A] px-6 text-sm font-bold text-[#111714] transition-opacity hover:opacity-90"
+                  >
+                    <Mic className="size-4" aria-hidden />
+                    Start voice report
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVoiceStarted(true)
+                      setTextInputMode(true)
+                    }}
+                    className="inline-flex h-11 items-center gap-2 rounded-full border border-[#303C32] bg-[#19211C] px-5 text-xs font-semibold text-[#F5F5ED] hover:border-[#D5F64A]/60"
+                  >
+                    <Keyboard className="size-4" aria-hidden />
+                    Type instead
+                  </button>
+                </div>
+                <p className="text-xs text-[#A3ACA5]">
+                  Tap Start voice report to enable your microphone.
+                </p>
+              </div>
+            )}
+
+            {/* Compact Control Bar */}
+            {voiceStarted && !isCallProcessing && (
+              <div className="flex w-full flex-col items-center gap-3">
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setTextInputMode((v) => !v)}
                     className={cn(
-                      'flex size-16 items-center justify-center rounded-full shadow-lg transition-all duration-200 hover:scale-[1.03] active:scale-[0.97]',
-                      phase === 'listening'
-                        ? 'bg-copper text-white ring-8 ring-copper/20'
-                        : 'bg-primary text-primary-foreground',
+                      'inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors',
+                      textInputMode
+                        ? 'border-[#D5F64A] bg-[#D5F64A]/15 text-[#D5F64A]'
+                        : 'border-[#303C32] bg-[#19211C] text-[#F5F5ED] hover:border-[#D5F64A]/50',
                     )}
                   >
-                    <Mic className="size-6" aria-hidden />
+                    <Keyboard className="size-3.5" aria-hidden />
+                    Type instead
                   </button>
 
                   {(phase === 'listening' || phase === 'responding' || recordingClip) && (
                     <button
                       type="button"
                       onClick={handleStopCallActivity}
-                      aria-label="Stop"
-                      className="inline-flex h-11 items-center gap-1.5 rounded-full bg-danger-soft px-4 text-xs font-semibold text-danger transition-colors hover:bg-danger hover:text-white"
+                      className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#303C32] bg-[#19211C] px-3 text-xs font-medium text-[#F5F5ED] hover:border-[#D5F64A]/50"
                     >
-                      <Square className="size-3.5 fill-current" aria-hidden />
-                      Stop
+                      <Square className="size-3 fill-current" aria-hidden />
+                      Pause
                     </button>
                   )}
+
+                  {/* Primary Circular Electric-Lime Microphone Button */}
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleListening(false)}
+                    aria-label={phase === 'listening' ? 'Submit spoken reply' : 'Tap to speak'}
+                    className={cn(
+                      'flex size-14 items-center justify-center rounded-full bg-[#D5F64A] text-[#111714] shadow-[0_10px_28px_-8px_rgba(213,246,74,0.5)] transition-all duration-150 hover:scale-[1.03] active:scale-[0.97]',
+                      phase === 'listening' && 'ring-6 ring-[#D5F64A]/25',
+                    )}
+                  >
+                    <Mic className="size-6" aria-hidden />
+                  </button>
 
                   <button
                     type="button"
                     onClick={handleRetryMic}
-                    aria-label="Retry voice recognition"
-                    className="inline-flex h-11 items-center gap-1.5 rounded-full bg-surface px-4 text-xs font-semibold text-foreground transition-colors hover:bg-surface/80"
+                    className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#303C32] bg-[#19211C] px-3 text-xs font-medium text-[#F5F5ED] hover:border-[#D5F64A]/50"
                   >
                     <RotateCw className="size-3.5" aria-hidden />
                     Retry
                   </button>
 
-                  {textInputMode && (
+                  {(textInputMode || speechCloudBlockedRef.current) && (
                     <button
                       type="button"
                       onClick={() => void handleToggleClipRecording()}
                       className={cn(
-                        'inline-flex h-11 items-center gap-1.5 rounded-full px-4 text-xs font-semibold transition-colors',
+                        'inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors',
                         recordingClip
-                          ? 'bg-copper text-white'
-                          : 'bg-surface text-foreground hover:bg-surface/80',
+                          ? 'border-[#D5F64A] bg-[#D5F64A] text-[#111714]'
+                          : 'border-[#303C32] bg-[#19211C] text-[#F5F5ED]',
                       )}
                     >
                       <Radio className="size-3.5" aria-hidden />
-                      {recordingClip ? 'Stop Clip' : 'Record Clip'}
+                      {recordingClip ? 'Stop clip' : 'Record clip'}
                     </button>
                   )}
-
-                  <button
-                    type="button"
-                    onClick={() => setTextInputMode((v) => !v)}
-                    aria-label="Toggle text input mode"
-                    className={cn(
-                      'flex size-11 items-center justify-center rounded-full bg-surface text-muted-foreground transition-colors hover:text-foreground',
-                      textInputMode && 'bg-card text-foreground shadow-sm',
-                    )}
-                  >
-                    <Keyboard className="size-4" aria-hidden />
-                  </button>
                 </div>
 
-                <p className="text-xs font-medium text-muted-foreground">
-                  {phase === 'listening'
-                    ? 'Listening live (EN / हिन्दी / Hinglish)… Pause or tap Mic when done'
-                    : phase === 'responding'
-                      ? 'Operator speaking… auto-listening resumes shortly'
-                      : textInputMode
-                        ? 'Text Input Mode — type below or tap Retry for microphone'
-                        : 'Tap the microphone to activate live voice capture'}
-                </p>
-
                 {textInputMode && (
-                  <form onSubmit={handleTypedSend} className="mt-1 flex w-full max-w-md gap-2">
+                  <form onSubmit={handleTypedSend} className="flex w-full max-w-md gap-2">
                     <input
                       value={typedReply}
                       onChange={(e) => setTypedReply(e.target.value)}
-                      placeholder="Reply naturally in English, Hindi, or Hinglish..."
+                      placeholder="Reply in English, Hindi, or Hinglish..."
                       autoFocus
-                      className="h-11 flex-1 rounded-xl bg-card px-4 text-xs shadow-sm outline-none ring-1 ring-border/45 focus:ring-2 focus:ring-primary"
+                      className="h-10 flex-1 rounded-xl border border-[#303C32] bg-[#101713] px-3.5 text-xs text-[#F5F5ED] placeholder:text-[#A3ACA5] outline-none focus:border-[#D5F64A]"
                     />
                     <button
                       type="submit"
-                      className="inline-flex h-11 items-center gap-1.5 rounded-xl bg-primary px-4 text-xs font-semibold text-primary-foreground hover:bg-primary/90"
+                      className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#D5F64A] px-4 text-xs font-bold text-[#111714] hover:opacity-90"
                     >
                       <Send className="size-3.5" aria-hidden />
                       Send
@@ -1374,14 +1695,17 @@ export function VoiceAssistantDialog({
                 )}
 
                 {history.length === 0 && (
-                  <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
-                    <span className="text-[11px] text-muted-foreground">Sample Voice Prompts:</span>
+                  <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+                    <span className="text-[11px] text-[#A3ACA5]">Demo inputs:</span>
                     {DEMO_PROMPTS.map((demo) => (
                       <button
                         key={demo.id}
                         type="button"
-                        onClick={() => void submitStudentUtterance(demo.prompt)}
-                        className="rounded-full bg-surface/75 px-3 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-surface"
+                        onClick={() => {
+                          setVoiceStarted(true)
+                          void submitStudentUtterance(demo.prompt)
+                        }}
+                        className="rounded-full border border-[#303C32] bg-[#19211C] px-2.5 py-1 text-[11px] text-[#A3ACA5] transition-colors hover:border-[#D5F64A]/60 hover:text-[#F5F5ED]"
                       >
                         {demo.label}
                       </button>
@@ -1390,240 +1714,285 @@ export function VoiceAssistantDialog({
                 )}
               </div>
             )}
+
+            {/* Compact Editable Report Summary */}
+            {voiceStarted && (history.length > 0 || editTitle || editDetails) && (
+              <div className="w-full rounded-2xl border border-[#303C32] bg-[#19211C] p-4 text-left">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-[#F5F5ED]">Report summary (editable)</p>
+                  <div className="flex items-center gap-2">
+                    {collected.displayDepartment && (
+                      <span className="rounded-full border border-[#D5F64A]/35 bg-[#D5F64A]/12 px-2.5 py-0.5 text-[11px] font-semibold text-[#D5F64A]">
+                        {collected.displayDepartment}
+                      </span>
+                    )}
+                    <span className="rounded-full border border-[#65D98B]/35 bg-[#65D98B]/12 px-2.5 py-0.5 text-[11px] font-semibold text-[#65D98B]">
+                      Campus verified
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="sm:col-span-2">
+                    <label htmlFor="live-draft-title" className="text-[11px] font-medium text-[#A3ACA5]">
+                      Issue title
+                    </label>
+                    <input
+                      id="live-draft-title"
+                      value={editTitle}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setEditTitle(val)
+                        setCollected((prev) => ({ ...prev, title: val, issueSummary: val }))
+                        invalidatePhotoReview()
+                      }}
+                      placeholder="Waiting for issue summary..."
+                      className="mt-1 h-9 w-full rounded-lg border border-[#303C32] bg-[#101713] px-3 text-xs text-[#F5F5ED] placeholder:text-[#A3ACA5] outline-none focus:border-[#D5F64A]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="live-draft-building" className="text-[11px] font-medium text-[#A3ACA5]">
+                      Building
+                    </label>
+                    <select
+                      id="live-draft-building"
+                      value={editBuilding}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setEditBuilding(val)
+                        setCollected((prev) => ({
+                          ...prev,
+                          building: val,
+                          locationCombined: editSpot.trim() ? `${val} · ${editSpot.trim()}` : val,
+                        }))
+                        invalidatePhotoReview()
+                      }}
+                      className="mt-1 h-9 w-full rounded-lg border border-[#303C32] bg-[#101713] px-2.5 text-xs text-[#F5F5ED] outline-none focus:border-[#D5F64A]"
+                    >
+                      {campusBuildings.map((b) => (
+                        <option key={b} value={b}>
+                          {b}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="live-draft-spot" className="text-[11px] font-medium text-[#A3ACA5]">
+                      Floor / room
+                    </label>
+                    <input
+                      id="live-draft-spot"
+                      value={editSpot}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setEditSpot(val)
+                        setCollected((prev) => ({
+                          ...prev,
+                          exactSpot: val,
+                          locationCombined: val.trim() ? `${editBuilding} · ${val.trim()}` : editBuilding,
+                        }))
+                        invalidatePhotoReview()
+                      }}
+                      placeholder="e.g. Room 21"
+                      className="mt-1 h-9 w-full rounded-lg border border-[#303C32] bg-[#101713] px-3 text-xs text-[#F5F5ED] placeholder:text-[#A3ACA5] outline-none focus:border-[#D5F64A]"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label htmlFor="live-draft-details" className="text-[11px] font-medium text-[#A3ACA5]">
+                      Description
+                    </label>
+                    <textarea
+                      id="live-draft-details"
+                      rows={2}
+                      value={editDetails}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setEditDetails(val)
+                        setCollected((prev) => ({ ...prev, rawDetails: val }))
+                        invalidatePhotoReview()
+                      }}
+                      placeholder="Details captured from voice..."
+                      className="mt-1 w-full rounded-lg border border-[#303C32] bg-[#101713] p-2.5 text-xs text-[#F5F5ED] placeholder:text-[#A3ACA5] outline-none focus:border-[#D5F64A]"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* COMPLAINT REVIEW CARD — ALL GENERATED TICKET & AI ANALYSIS FIELDS */}
-        {phase === 'review' && analysis && (
-          <div className="flex flex-col gap-6">
-            <div className="flex flex-col gap-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <span aria-hidden className="h-0.5 w-6 bg-copper" />
-                  <p className="text-[11px] font-semibold tracking-[0.18em] text-copper uppercase">
-                    Complaint Review Card
-                  </p>
-                </div>
-                <span className="rounded-full bg-surface px-3 py-1 text-[11px] font-semibold text-navy">
-                  {analysis.safetyRisk || emergencyDetected ? 'Safety Risk Flagged' : 'Standard Risk'}
-                </span>
-              </div>
-              <h2 className="font-serif text-2xl font-semibold leading-tight text-foreground sm:text-3xl">
-                {collected.title || collected.issueSummary || editTitle}
-              </h2>
-              <p className="text-xs leading-relaxed text-muted-foreground sm:text-sm">
-                <strong className="font-semibold text-foreground">Executive Summary:</strong>{' '}
-                {analysis.executiveSummary ?? analysis.summary}
+        {/* OPTIONAL PHOTO EVIDENCE STEP */}
+        {phase === 'photo_prompt' && analysis && (
+          <div className="flex flex-col gap-5">
+            <div className="text-center">
+              <p className="text-[11px] font-bold tracking-wider text-[#D5F64A] uppercase">
+                Optional photo evidence
+              </p>
+              <h3 className="mt-1 text-2xl font-bold text-[#F5F5ED]">Would you like to add a photo?</h3>
+              <p className="mt-1 text-xs text-[#A3ACA5]">
+                Avoid including faces, IDs, or personal details.
               </p>
             </div>
 
-            <dl className="grid gap-3 sm:grid-cols-2">
-              <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
-                <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Category</dt>
-                <dd className="mt-1 text-sm font-semibold text-foreground">{analysis.category}</dd>
-              </div>
-
-              <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
-                <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Department</dt>
-                <dd className="mt-1 text-sm font-semibold text-foreground">
-                  {analysis.displayDepartment ?? analysis.department} · {analysis.owner}
-                </dd>
-              </div>
-
-              <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
-                <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Priority</dt>
-                <dd className="mt-1 flex items-center gap-2">
-                  <PriorityLabel priority={analysis.priority} pill />
-                  {analysis.priorityLabel && analysis.priorityLabel.toLowerCase() === 'emergency' && (
-                    <span className="rounded-full bg-danger px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-white uppercase">
-                      Emergency
-                    </span>
-                  )}
-                </dd>
-              </div>
-
-              <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
-                <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Location</dt>
-                <dd className="mt-1 flex items-center gap-1.5 text-sm font-semibold text-foreground">
-                  <MapPin className="size-3.5 shrink-0 text-copper" aria-hidden />
-                  <span>{collected.locationCombined}</span>
-                </dd>
-              </div>
-
-              <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
-                <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                  Affected Area
-                </dt>
-                <dd className="mt-1 text-sm font-semibold text-foreground">
-                  {analysis.affectedArea || collected.affectedArea || collected.locationCombined}
-                </dd>
-              </div>
-
-              <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
-                <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                  Estimated Resolution Time
-                </dt>
-                <dd className="mt-1 inline-flex items-center gap-1.5 text-sm font-semibold text-copper">
-                  <Clock className="size-4" aria-hidden />
-                  {analysis.estimatedResolutionText}
-                </dd>
-              </div>
-
-              <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
-                <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Risk Score</dt>
-                <dd className="mt-1 flex items-center gap-2 text-sm font-semibold text-foreground tabular-nums">
-                  <span>{analysis.riskScore ?? (analysis.isEmergency ? 94 : 68)} / 100</span>
-                </dd>
-              </div>
-
-              <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
-                <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                  Confidence Score
-                </dt>
-                <dd className="mt-1 flex items-center gap-2.5 text-sm font-semibold text-success tabular-nums">
-                  <span>{Math.round(analysis.confidence * 100)}%</span>
-                  <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-card">
-                    <span
-                      className="block h-full rounded-full bg-success"
-                      style={{ width: `${Math.round(analysis.confidence * 100)}%` }}
-                    />
-                  </span>
-                </dd>
-              </div>
-
-              {analysis.recommendedAction && (
-                <div className="rounded-2xl bg-accent-soft/55 px-5 py-3.5 sm:col-span-2">
-                  <dt className="text-[11px] font-medium tracking-wider text-copper uppercase">
-                    Recommended Action
-                  </dt>
-                  <dd className="mt-1 text-xs font-medium leading-relaxed text-foreground">
-                    {analysis.recommendedAction}
-                  </dd>
-                </div>
-              )}
-
-              <div className="rounded-2xl bg-surface/55 px-5 py-3.5 sm:col-span-2">
-                <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                  Escalation Recommendation
-                </dt>
-                <dd className="mt-1 text-sm font-semibold text-foreground">
-                  {analysis.escalationLevel ?? (analysis.isEmergency ? 'Immediate Emergency Escalation' : 'Standard Department SLA')}
-                </dd>
-              </div>
-
-              {analysis.similarComplaintSummary && (
-                <div className="rounded-2xl bg-surface/55 px-5 py-3.5 sm:col-span-2">
-                  <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                    Similar Complaint Summary
-                  </dt>
-                  <dd className="mt-1 text-xs leading-relaxed text-foreground">
-                    {analysis.similarComplaintSummary}
-                  </dd>
-                </div>
-              )}
-            </dl>
-
-            {/* Optional Image Upload & Intake Assessment */}
             <input
               ref={imageInputRef}
               type="file"
-              accept="image/*"
+              accept="image/jpeg,image/png,image/webp"
               onChange={handleDraftImageUpload}
               className="hidden"
             />
-            {imageDataUrl && imageName ? (
-              <div className="flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
-                    Optional Image Assessment Attached
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setImageDataUrl(undefined)
-                      setImageName(undefined)
-                      setImageSizeBytes(undefined)
-                      if (imageInputRef.current) imageInputRef.current.value = ''
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg bg-danger-soft px-2.5 py-1 text-[11px] font-semibold text-danger"
-                  >
-                    <Trash2 className="size-3" aria-hidden />
-                    Remove Image
-                  </button>
-                </div>
-                <ImageAssessmentPanel
-                  report={buildImageAssessmentReport({
-                    imageName,
-                    fileSizeBytes: imageSizeBytes,
-                    title: collected.title || collected.issueSummary || editTitle,
-                    location: collected.locationCombined || editBuilding,
-                    details: collected.rawDetails || editDetails,
-                    analysis,
-                  })}
-                  imageDataUrl={imageDataUrl}
-                  complaintTitle={collected.title || collected.issueSummary || editTitle}
-                  complaintLocation={collected.locationCombined || editBuilding}
-                />
+
+            {!imageDataUrl ? (
+              <div className="flex flex-wrap items-center justify-center gap-3 py-4">
+                <button
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-[#D5F64A] px-5 text-xs font-bold text-[#111714] hover:opacity-90"
+                >
+                  <Upload className="size-4" aria-hidden />
+                  Upload photo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPhase('review')
+                    speakOperatorLine(
+                      `Ready to review your ${analysis.category} report for ${collected.locationCombined || editBuilding}.`,
+                      voiceLang,
+                      false,
+                    )
+                  }}
+                  className="inline-flex h-11 items-center gap-2 rounded-xl border border-[#303C32] bg-[#19211C] px-5 text-xs font-semibold text-[#F5F5ED]"
+                >
+                  Skip
+                </button>
               </div>
+            ) : (
+              <SharedEvidenceReview
+                variant="split"
+                imageDataUrl={imageDataUrl}
+                imageName={imageName}
+                imageSizeBytes={imageSizeBytes}
+                evidenceState={sharedEvidenceState}
+                onReplace={() => imageInputRef.current?.click()}
+                onRemove={() => {
+                  invalidatePhotoReview()
+                  setImageDataUrl(undefined)
+                  setImageName(undefined)
+                  setImageSizeBytes(undefined)
+                  if (imageInputRef.current) imageInputRef.current.value = ''
+                }}
+                onRetry={() => void runVoicePhotoAnalysis(imageDataUrl)}
+                continueLabel={photoChecking || photoReviewError ? 'Continue for staff review' : 'Continue'}
+                onContinue={() => {
+                  if (photoChecking) {
+                    evidenceAbortRef.current?.abort()
+                    setPhotoChecking(false)
+                    setPhotoReviewBypassed(true)
+                  }
+                  setPhase('review')
+                  speakOperatorLine(
+                    `Ready to review your ${analysis.category} report for ${collected.locationCombined || editBuilding}.`,
+                    voiceLang,
+                    false,
+                  )
+                }}
+              />
+            )}
+          </div>
+        )}
+
+        {/* SHARED FINAL CONFIRMATION */}
+        {phase === 'review' && analysis && (
+          <div className="flex flex-col gap-5">
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              onChange={handleDraftImageUpload}
+              className="hidden"
+            />
+
+            {imageDataUrl && imageName ? (
+              <SharedEvidenceReview
+                variant="split"
+                imageDataUrl={imageDataUrl}
+                imageName={imageName}
+                imageSizeBytes={imageSizeBytes}
+                evidenceState={sharedEvidenceState}
+                onReplace={() => imageInputRef.current?.click()}
+                onRemove={() => {
+                  invalidatePhotoReview()
+                  setImageDataUrl(undefined)
+                  setImageName(undefined)
+                  setImageSizeBytes(undefined)
+                  if (imageInputRef.current) imageInputRef.current.value = ''
+                }}
+                onRetry={() => void runVoicePhotoAnalysis(imageDataUrl)}
+              />
             ) : (
               <button
                 type="button"
                 onClick={() => imageInputRef.current?.click()}
-                className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-border bg-surface/35 px-4 py-3 text-xs font-medium text-muted-foreground transition-colors hover:border-copper hover:bg-surface/65 hover:text-foreground"
+                className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-[#303C32] bg-[#19211C] px-4 py-3 text-xs font-medium text-[#A3ACA5] transition-colors hover:border-[#D5F64A]/60 hover:text-[#F5F5ED]"
               >
-                <Camera className="size-4 text-copper" aria-hidden />
-                <span>Attach optional image for intake assessment (manual review)</span>
-                <Upload className="size-3.5" aria-hidden />
+                <Camera className="size-4 text-[#D5F64A]" aria-hidden />
+                <span>Attach optional photo (AI evidence review)</span>
               </button>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setPhase('editing')}
-                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-surface px-4 text-xs font-semibold text-foreground transition-colors hover:bg-surface/80"
-                >
-                  <PencilLine className="size-4" aria-hidden />
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleCancelTicket()}
-                  className="inline-flex h-11 items-center gap-2 rounded-xl bg-danger-soft px-4 text-xs font-semibold text-danger transition-colors hover:bg-danger hover:text-white"
-                >
-                  <XCircle className="size-4" aria-hidden />
-                  Cancel
-                </button>
-              </div>
-
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={handleFinalSubmit}
-                className="inline-flex h-11 items-center gap-2 rounded-xl bg-primary px-6 text-xs font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:opacity-60"
-              >
-                {submitting ? (
-                  <Loader2 className="size-4 animate-spin" aria-hidden />
-                ) : (
-                  <CheckCircle2 className="size-4" aria-hidden />
-                )}
-                Submit Complaint
-              </button>
-            </div>
+            <SharedComplaintConfirmation
+              title={collected.title || collected.issueSummary || editTitle}
+              description={collected.rawDetails || editDetails}
+              locationVerified
+              buildingAndRoom={collected.locationCombined || editBuilding}
+              department={analysis.displayDepartment ?? analysis.department}
+              assigneeLabel={analysis.owner}
+              priority={analysis.priority}
+              eta={analysis.estimatedResolutionText}
+              evidenceStatusLabel={
+                imageDataUrl
+                  ? photoReview
+                    ? `${photoReview.relevance} · ${photoReview.imageIntegrity}`
+                    : 'Awaiting staff review'
+                  : undefined
+              }
+              evidenceReady={Boolean(photoReview && photoReview.relevance === 'Supports the report')}
+              aiSummary={analysis.executiveSummary ?? analysis.summary}
+              confidence={analysis.confidence}
+              similarReportsCount={analysis.similarReportsCount}
+              submitting={submitting}
+              submitButtonLabel={
+                submitting
+                  ? submitLocationState === 'checking'
+                    ? 'Verifying location…'
+                    : 'Sending…'
+                  : error
+                    ? 'Retry location & send'
+                    : 'Confirm and send'
+              }
+              error={error}
+              onBack={() => void handleCancelTicket()}
+              onEdit={() => {
+                setError(null)
+                setSubmitLocationState('idle')
+                setPhase('editing')
+              }}
+              onConfirm={handleFinalSubmit}
+            />
           </div>
         )}
 
         {/* INLINE EDIT PANEL */}
         {phase === 'editing' && (
-          <form onSubmit={handleReanalyzeEdits} className="flex flex-col gap-5">
+          <form onSubmit={handleReanalyzeEdits} className="flex flex-col gap-4">
             <div>
-              <p className="text-[11px] font-semibold tracking-[0.16em] text-copper uppercase">Edit Details</p>
-              <h2 className="mt-1 font-serif text-2xl font-semibold">Refine Ticket Information</h2>
+              <p className="text-[11px] font-bold tracking-wider text-[#D5F64A] uppercase">Edit details</p>
+              <h3 className="mt-1 text-xl font-bold text-[#F5F5ED]">Refine ticket information</h3>
             </div>
 
-            <div className="flex flex-col gap-2">
-              <label htmlFor="voice-edit-title" className="text-xs font-semibold">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="voice-edit-title" className="text-xs font-semibold text-[#F5F5ED]">
                 Title
               </label>
               <input
@@ -1631,20 +2000,20 @@ export function VoiceAssistantDialog({
                 required
                 value={editTitle}
                 onChange={(e) => setEditTitle(e.target.value)}
-                className="h-11 rounded-xl bg-card px-4 text-sm outline-none ring-1 ring-border/45 focus:ring-2 focus:ring-primary"
+                className="h-10 rounded-xl border border-[#303C32] bg-[#101713] px-3.5 text-sm text-[#F5F5ED] outline-none focus:border-[#D5F64A]"
               />
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
-              <div className="flex flex-col gap-2">
-                <label htmlFor="voice-edit-building" className="text-xs font-semibold">
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="voice-edit-building" className="text-xs font-semibold text-[#F5F5ED]">
                   Building
                 </label>
                 <select
                   id="voice-edit-building"
                   value={editBuilding}
                   onChange={(e) => setEditBuilding(e.target.value)}
-                  className="h-11 rounded-xl bg-card px-3 text-sm outline-none ring-1 ring-border/45 focus:ring-2 focus:ring-primary"
+                  className="h-10 rounded-xl border border-[#303C32] bg-[#101713] px-3 text-sm text-[#F5F5ED] outline-none focus:border-[#D5F64A]"
                 >
                   {campusBuildings.map((b) => (
                     <option key={b} value={b}>
@@ -1653,39 +2022,39 @@ export function VoiceAssistantDialog({
                   ))}
                 </select>
               </div>
-              <div className="flex flex-col gap-2">
-                <label htmlFor="voice-edit-spot" className="text-xs font-semibold">
-                  Exact Area / Room
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="voice-edit-spot" className="text-xs font-semibold text-[#F5F5ED]">
+                  Floor / room
                 </label>
                 <input
                   id="voice-edit-spot"
                   value={editSpot}
                   onChange={(e) => setEditSpot(e.target.value)}
                   placeholder="Room 214 / Second floor"
-                  className="h-11 rounded-xl bg-card px-4 text-sm outline-none ring-1 ring-border/45 focus:ring-2 focus:ring-primary"
+                  className="h-10 rounded-xl border border-[#303C32] bg-[#101713] px-3.5 text-sm text-[#F5F5ED] placeholder:text-[#A3ACA5] outline-none focus:border-[#D5F64A]"
                 />
               </div>
             </div>
 
-            <div className="flex flex-col gap-2">
-              <label htmlFor="voice-edit-details" className="text-xs font-semibold">
-                Summary &amp; Voice Notes
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="voice-edit-details" className="text-xs font-semibold text-[#F5F5ED]">
+                Description
               </label>
               <textarea
                 id="voice-edit-details"
                 rows={3}
                 value={editDetails}
                 onChange={(e) => setEditDetails(e.target.value)}
-                className="rounded-xl bg-card p-3.5 text-sm outline-none ring-1 ring-border/45 focus:ring-2 focus:ring-primary"
+                className="rounded-xl border border-[#303C32] bg-[#101713] p-3 text-sm text-[#F5F5ED] outline-none focus:border-[#D5F64A]"
               />
             </div>
 
-            <label className="flex items-center gap-2.5 text-xs font-semibold text-danger">
+            <label className="flex items-center gap-2.5 text-xs font-semibold text-[#F87171]">
               <input
                 type="checkbox"
                 checked={editEmergency}
                 onChange={(e) => setEditEmergency(e.target.checked)}
-                className="size-4 rounded accent-danger"
+                className="size-4 accent-[#F87171]"
               />
               Mark as Critical Emergency Hazard
             </label>
@@ -1694,50 +2063,34 @@ export function VoiceAssistantDialog({
               <button
                 type="button"
                 onClick={() => setPhase('review')}
-                className="h-10 rounded-xl bg-surface px-4 text-xs font-semibold"
+                className="h-10 rounded-xl border border-[#303C32] bg-[#19211C] px-4 text-xs font-semibold text-[#F5F5ED]"
               >
-                Back to Review
+                Back to review
               </button>
               <button
                 type="submit"
                 disabled={submitting}
-                className="inline-flex h-10 items-center gap-2 rounded-xl bg-primary px-5 text-xs font-semibold text-primary-foreground hover:bg-primary/90"
+                className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#D5F64A] px-5 text-xs font-bold text-[#111714] hover:opacity-90"
               >
                 {submitting && <Loader2 className="size-3.5 animate-spin" aria-hidden />}
-                Update Ticket
+                Update ticket
               </button>
             </div>
           </form>
         )}
 
-        {/* DISPATCH CONFIRMATION */}
-        {phase === 'submitted' && analysis && (
-          <div className="flex flex-col items-center py-6 text-center">
-            <div className="flex size-20 items-center justify-center rounded-full bg-success-soft text-success shadow-sm">
-              <CheckCircle2 className="size-10" aria-hidden />
-            </div>
-            <p className="mt-5 font-mono text-xs font-semibold tracking-[0.18em] text-copper uppercase">
-              Ticket {createdTicketId} Stored in Supabase
-            </p>
-            <h2 className="mt-2 font-serif text-3xl font-semibold text-foreground">
-              Dispatched to {analysis.department}
-            </h2>
-            <p className="mt-2 max-w-md text-sm leading-relaxed text-muted-foreground">
-              Assigned to <strong>{analysis.owner}</strong> ({analysis.priority.toUpperCase()} priority). Voice transcript,
-              conversation history, AI analysis, and confirmation status saved.
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                const id = createdTicketId
-                handleEndCall()
-                if (id && onCompletedTicket) onCompletedTicket(id)
-              }}
-              className="mt-7 inline-flex h-11 items-center gap-2 rounded-xl bg-primary px-6 text-xs font-semibold text-primary-foreground hover:bg-primary/90"
-            >
-              Track Complaint Live
-            </button>
-          </div>
+        {/* SHARED SUCCESS SCREEN */}
+        {phase === 'submitted' && analysis && createdTicketId && (
+          <SharedComplaintSuccess
+            ticketId={createdTicketId}
+            department={analysis.displayDepartment ?? analysis.department}
+            assigneeLabel={analysis.owner}
+            onTrack={() => {
+              const id = createdTicketId
+              handleEndCall()
+              if (id && onCompletedTicket) onCompletedTicket(id)
+            }}
+          />
         )}
       </div>
     </dialog>

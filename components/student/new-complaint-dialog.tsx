@@ -1,28 +1,39 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
   Camera,
+  CheckCircle2,
   Clock,
+  Eye,
   Languages,
   Loader2,
   Mic,
   MicOff,
+  RefreshCw,
   Route,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { campusBuildings, type TriageAnalysis, type VoiceLanguage } from '@/lib/types'
+import { campusBuildings, type PhotoEvidenceAnalysis, type TriageAnalysis, type VoiceLanguage } from '@/lib/types'
 import { PriorityLabel } from '@/components/cas-ui'
 import { AiAnalysisPipeline } from '@/components/ai-decision-engine'
-import { ImageAssessmentPanel } from '@/components/student/image-assessment-panel'
-import { buildImageAssessmentReport } from '@/lib/intelligence/image-assessment'
+import { EmergencySecurityNotice, LocationPermissionHelp } from '@/components/student/verify-campus-location'
+import {
+  ApiActionError,
+  isLocationErrorCode,
+  mapServerLocationCodeToState,
+  requestFreshBrowserLocation,
+  type CampusLocationSample,
+  type LocationCheckState,
+} from '@/lib/campus-location'
 
 const inputClass =
   'h-10 w-full rounded-lg border border-input bg-card px-3 text-sm outline-none transition-colors placeholder:text-muted-foreground focus:border-primary focus:ring-3 focus:ring-primary/15'
@@ -83,12 +94,17 @@ export function NewComplaintDialog({
     voiceUsed: boolean
     imageDataUrl?: string
     imageName?: string
+    evidenceReviewToken?: string
+    locationCheck: CampusLocationSample
     analysis: TriageAnalysis & { similarReportsCount?: number; estimatedImpactStudents?: number }
   }) => void | Promise<void>
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const evidenceAbortRef = useRef<AbortController | null>(null)
+  const latestEvidenceSigRef = useRef<string>('')
+  const prevImageRef = useRef<string | undefined>(undefined)
 
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
@@ -101,12 +117,18 @@ export function NewComplaintDialog({
   const [voiceHint, setVoiceHint] = useState<string | null>(null)
   const [imageDataUrl, setImageDataUrl] = useState<string | undefined>()
   const [imageName, setImageName] = useState<string | undefined>()
-  const [imageSizeBytes, setImageSizeBytes] = useState<number | undefined>()
+  const [evidenceState, setEvidenceState] = useState<
+    | { status: 'idle' }
+    | { status: 'checking'; signature: string }
+    | { status: 'ready'; signature: string; review: PhotoEvidenceAnalysis; token: string }
+    | { status: 'error'; signature: string; message: string }
+  >({ status: 'idle' })
   const [analysis, setAnalysis] = useState<TriageAnalysis | null>(null)
   const [analyzingStep, setAnalyzingStep] = useState(0)
   const [isAnalyzingView, setIsAnalyzingView] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [confirmLocationState, setConfirmLocationState] = useState<LocationCheckState>('idle')
 
   useEffect(() => {
     setIsEmergency(initialEmergency)
@@ -122,11 +144,15 @@ export function NewComplaintDialog({
   useEffect(() => {
     return () => {
       recognitionRef.current?.stop()
+      evidenceAbortRef.current?.abort()
     }
   }, [])
 
   function resetAll() {
     recognitionRef.current?.stop()
+    evidenceAbortRef.current?.abort()
+    latestEvidenceSigRef.current = ''
+    prevImageRef.current = undefined
     setListening(false)
     setTitle('')
     setDescription('')
@@ -137,12 +163,13 @@ export function NewComplaintDialog({
     setVoiceHint(null)
     setImageDataUrl(undefined)
     setImageName(undefined)
-    setImageSizeBytes(undefined)
+    setEvidenceState({ status: 'idle' })
     setAnalysis(null)
     setAnalyzingStep(0)
     setIsAnalyzingView(false)
     setError(null)
     setLoading(false)
+    setConfirmLocationState('idle')
   }
 
   function handleClose() {
@@ -227,8 +254,14 @@ export function NewComplaintDialog({
   function handleImageUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setError('Unsupported photo format. Please upload a JPEG, PNG, or WebP image.')
+      e.target.value = ''
+      return
+    }
     if (file.size > 2 * 1024 * 1024) {
-      setError('Image must be under 2 MB.')
+      setError('Image must be 2 MB or smaller.')
+      e.target.value = ''
       return
     }
     const reader = new FileReader()
@@ -236,14 +269,126 @@ export function NewComplaintDialog({
       if (typeof reader.result === 'string') {
         setImageDataUrl(reader.result)
         setImageName(file.name)
-        setImageSizeBytes(file.size)
         setError(null)
       }
     }
     reader.readAsDataURL(file)
+    e.target.value = ''
   }
 
   const combinedLocation = roomDetail.trim() ? `${building} · ${roomDetail.trim()}` : building
+  const hasMeaningfulReportText = title.trim().length >= 3 || description.trim().length >= 3
+
+  const evidenceDraftSignature = useMemo(() => {
+    if (!imageDataUrl) return ''
+    const normTitle = title.trim() || description.trim().slice(0, 120)
+    const normDesc = description.trim() || normTitle
+    return `${imageDataUrl.length}:${imageDataUrl.slice(0, 64)}:${imageDataUrl.slice(-32)}|${normTitle}|${normDesc}|${combinedLocation}|${building}`
+  }, [imageDataUrl, title, description, combinedLocation, building])
+
+  const runEvidenceReview = useCallback(
+    async (
+      targetSig: string,
+      payload: {
+        imageDataUrl: string
+        title: string
+        description: string
+        location: string
+        building: string
+      },
+    ) => {
+      evidenceAbortRef.current?.abort()
+      const controller = new AbortController()
+      evidenceAbortRef.current = controller
+      latestEvidenceSigRef.current = targetSig
+      setEvidenceState({ status: 'checking', signature: targetSig })
+
+      try {
+        const res = await fetch('/api/campus/evidence/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify(payload),
+        })
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean
+          review?: PhotoEvidenceAnalysis
+          reviewToken?: string
+          error?: string
+        } | null
+
+        if (controller.signal.aborted || latestEvidenceSigRef.current !== targetSig) {
+          return
+        }
+
+        if (!res.ok || !json?.ok || !json.review || !json.reviewToken) {
+          setEvidenceState({
+            status: 'error',
+            signature: targetSig,
+            message: json?.error || 'AI photo review is unavailable. Your photo will be sent to staff when you submit.',
+          })
+          return
+        }
+
+        setEvidenceState({
+          status: 'ready',
+          signature: targetSig,
+          review: json.review,
+          token: json.reviewToken,
+        })
+      } catch (err) {
+        if (controller.signal.aborted || latestEvidenceSigRef.current !== targetSig) {
+          return
+        }
+        setEvidenceState({
+          status: 'error',
+          signature: targetSig,
+          message:
+            err instanceof Error && err.message
+              ? 'AI photo review is unavailable. Your photo will be sent to staff when you submit.'
+              : 'AI photo review is unavailable. Your photo will be sent to staff when you submit.',
+        })
+      }
+    },
+    [],
+  )
+
+  useEffect(() => {
+    if (!imageDataUrl || !hasMeaningfulReportText) {
+      evidenceAbortRef.current?.abort()
+      latestEvidenceSigRef.current = ''
+      prevImageRef.current = imageDataUrl
+      setEvidenceState({ status: 'idle' })
+      return
+    }
+
+    const imageChanged = prevImageRef.current !== imageDataUrl
+    prevImageRef.current = imageDataUrl
+
+    // Invalidate previous verdict immediately when report text or photo changes
+    latestEvidenceSigRef.current = evidenceDraftSignature
+    setEvidenceState((curr) => {
+      if (curr.status !== 'idle' && curr.signature !== evidenceDraftSignature) {
+        return { status: 'idle' }
+      }
+      return curr
+    })
+
+    const delayMs = imageChanged ? 120 : 600
+    const timer = window.setTimeout(() => {
+      void runEvidenceReview(evidenceDraftSignature, {
+        imageDataUrl,
+        title: title.trim(),
+        description: description.trim(),
+        location: combinedLocation,
+        building,
+      })
+    }, delayMs)
+
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [imageDataUrl, hasMeaningfulReportText, title, description, combinedLocation, building, evidenceDraftSignature, runEvidenceReview])
 
   async function handleAnalyze(e: React.FormEvent) {
     e.preventDefault()
@@ -266,7 +411,6 @@ export function NewComplaintDialog({
           isEmergency,
           languageHint: voiceLang,
           imageName,
-          imageSizeBytes,
         }),
       })
 
@@ -297,9 +441,23 @@ export function NewComplaintDialog({
   }
 
   async function handleConfirm() {
-    if (!analysis) return
+    if (!analysis || loading) return
     setLoading(true)
+    setError(null)
+    setConfirmLocationState('checking')
     try {
+      const locResult = await requestFreshBrowserLocation()
+      if (!locResult.ok) {
+        setConfirmLocationState(locResult.state)
+        setError(locResult.error)
+        return
+      }
+
+      setConfirmLocationState('on_campus')
+      const activeEvidenceToken =
+        imageDataUrl && evidenceState.status === 'ready' && evidenceState.signature === evidenceDraftSignature
+          ? evidenceState.token
+          : undefined
       await onSubmitComplaint({
         title: title.trim(),
         description: description.trim() || title.trim(),
@@ -309,9 +467,18 @@ export function NewComplaintDialog({
         voiceUsed,
         imageDataUrl,
         imageName,
+        evidenceReviewToken: activeEvidenceToken,
+        locationCheck: locResult.sample,
         analysis,
       })
       resetAll()
+    } catch (err) {
+      if (err instanceof ApiActionError && isLocationErrorCode(err.code)) {
+        setConfirmLocationState(mapServerLocationCodeToState(err.code))
+      } else {
+        setConfirmLocationState('service_error')
+      }
+      setError(err instanceof Error ? err.message : 'Could not submit complaint. Please retry.')
     } finally {
       setLoading(false)
     }
@@ -322,7 +489,7 @@ export function NewComplaintDialog({
       ref={dialogRef}
       onClose={handleClose}
       aria-labelledby="new-complaint-title"
-      className="m-auto w-[calc(100%-1.5rem)] max-w-2xl rounded-2xl border bg-card p-0 text-foreground shadow-editorial backdrop:bg-primary/45"
+      className="m-auto w-[calc(100%-1.5rem)] max-w-2xl rounded-2xl border bg-card p-0 text-foreground shadow-editorial backdrop:bg-black/45"
     >
       {/* Modal Header */}
       <div
@@ -439,23 +606,24 @@ export function NewComplaintDialog({
             </div>
           </div>
 
-          {imageName && (
-            <ImageAssessmentPanel
-              report={
-                analysis.imageAssessment ??
-                buildImageAssessmentReport({
-                  imageName,
-                  fileSizeBytes: imageSizeBytes,
-                  title: title.trim(),
-                  location: combinedLocation,
-                  details: description.trim(),
-                  analysis,
-                })
-              }
-              imageDataUrl={imageDataUrl}
-              complaintTitle={title.trim()}
-              complaintLocation={combinedLocation}
-            />
+          {imageDataUrl && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border bg-surface/50 px-4 py-3 text-xs">
+              <div className="flex items-center gap-2.5">
+                <Camera className="size-4 shrink-0 text-copper" aria-hidden />
+                <span>
+                  Photo attachment: <strong>{imageName ?? 'Attached photo'}</strong>
+                </span>
+              </div>
+              {evidenceState.status === 'ready' && evidenceState.signature === evidenceDraftSignature ? (
+                <span className="rounded-full bg-success-soft px-2.5 py-0.5 text-[11px] font-semibold text-success">
+                  {evidenceState.review.relevance} · {evidenceState.review.imageIntegrity}
+                </span>
+              ) : (
+                <span className="rounded-full bg-surface px-2.5 py-0.5 text-[11px] font-semibold text-muted-foreground">
+                  Awaiting staff review
+                </span>
+              )}
+            </div>
           )}
 
           {(analysis.isEmergency || analysis.emergencyKeywords.length > 0) && (
@@ -488,21 +656,45 @@ export function NewComplaintDialog({
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-3 pt-1">
+          {(isEmergency || analysis.isEmergency) && <EmergencySecurityNotice />}
+
+          {error && (
+            <div className="flex flex-col gap-2">
+              <p role="alert" className="rounded-lg bg-danger-soft px-3.5 py-2.5 text-xs font-medium text-danger">
+                {error}
+              </p>
+              {confirmLocationState === 'permission_blocked' && <LocationPermissionHelp />}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <button
               type="button"
-              onClick={() => setAnalysis(null)}
-              className="inline-flex h-10 items-center gap-2 rounded-lg border px-4 text-sm font-medium hover:bg-surface"
+              disabled={loading}
+              onClick={() => {
+                setError(null)
+                setConfirmLocationState('idle')
+                setAnalysis(null)
+              }}
+              className="inline-flex h-10 items-center gap-2 rounded-lg border px-4 text-sm font-medium hover:bg-surface disabled:opacity-60"
             >
               <ArrowLeft className="size-4" aria-hidden />
               Edit Complaint
             </button>
             <button
               type="button"
+              disabled={loading}
               onClick={handleConfirm}
-              className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground hover:bg-primary/90"
+              className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
             >
-              Confirm & Dispatch to {analysis.displayDepartment ?? analysis.department}
+              {loading && <Loader2 className="size-4 animate-spin" aria-hidden />}
+              {loading
+                ? confirmLocationState === 'checking'
+                  ? 'Verifying Location…'
+                  : 'Dispatching…'
+                : error
+                  ? 'Retry Location & Submit'
+                  : `Confirm & Dispatch to ${analysis.displayDepartment ?? analysis.department}`}
             </button>
           </div>
         </div>
@@ -530,6 +722,8 @@ export function NewComplaintDialog({
               {isEmergency ? 'EMERGENCY ON' : 'Normal Priority'}
             </button>
           </div>
+
+          {isEmergency && <EmergencySecurityNotice />}
 
           {/* Voice Complaint Bar (Hindi / English) */}
           <div className="flex flex-col gap-3 rounded-xl border bg-surface/60 p-4">
@@ -661,58 +855,153 @@ export function NewComplaintDialog({
             </div>
           </div>
 
-          {/* Optional Image Upload & Preliminary Image Assessment */}
+          {/* Optional Photo Evidence & AI Photo Evidence Review */}
           <div className="flex flex-col gap-2">
             <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Optional Image Upload <span className="font-normal lowercase">(max 2 MB · intake assessment)</span>
+              Photo Evidence <span className="font-normal lowercase">(optional · JPEG, PNG, or WebP, max 2 MB)</span>
             </span>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              Photos are sent for AI review — avoid including faces, IDs, or other personal details.
+            </p>
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              accept="image/jpeg,image/png,image/webp"
               onChange={handleImageUpload}
               className="hidden"
             />
             {imageDataUrl ? (
-              <div className="flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-4 rounded-xl border bg-background p-3">
+              <div className="flex flex-col gap-3 rounded-xl border bg-background p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-3">
                     <img src={imageDataUrl} alt="Uploaded issue preview" className="size-14 rounded-lg border object-cover" />
                     <div>
                       <p className="text-xs font-semibold">{imageName ?? 'Attached photo'}</p>
-                      <p className="text-[11px] text-success font-medium">
-                        Image Received · Ready for assessment report
-                      </p>
+                      <p className="text-[11px] text-muted-foreground">Optional attachment for AI &amp; staff inspection</p>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setImageDataUrl(undefined)
-                      setImageName(undefined)
-                      setImageSizeBytes(undefined)
-                      if (fileInputRef.current) fileInputRef.current.value = ''
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs text-danger hover:bg-danger-soft"
-                  >
-                    <Trash2 className="size-3.5" aria-hidden />
-                    Remove
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 rounded-lg border bg-card px-2.5 py-1.5 text-xs font-medium hover:bg-surface"
+                    >
+                      <RefreshCw className="size-3" aria-hidden />
+                      Replace
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        evidenceAbortRef.current?.abort()
+                        latestEvidenceSigRef.current = ''
+                        setImageDataUrl(undefined)
+                        setImageName(undefined)
+                        setEvidenceState({ status: 'idle' })
+                        if (fileInputRef.current) fileInputRef.current.value = ''
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs text-danger hover:bg-danger-soft"
+                    >
+                      <Trash2 className="size-3.5" aria-hidden />
+                      Remove
+                    </button>
+                  </div>
                 </div>
-                {imageName && title.trim().length >= 3 && (
-                  <ImageAssessmentPanel
-                    report={buildImageAssessmentReport({
-                      imageName,
-                      fileSizeBytes: imageSizeBytes,
-                      title: title.trim(),
-                      location: combinedLocation,
-                      details: description.trim(),
-                    })}
-                    imageDataUrl={imageDataUrl}
-                    complaintTitle={title.trim()}
-                    complaintLocation={combinedLocation}
-                  />
-                )}
+
+                <div className="rounded-xl border border-border/60 bg-surface/55 p-3.5 text-xs">
+                  {!hasMeaningfulReportText ? (
+                    <p className="text-muted-foreground">Add a short issue description to check this photo.</p>
+                  ) : evidenceState.status === 'checking' ? (
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="inline-flex items-center gap-2 font-medium text-foreground">
+                        <Loader2 className="size-3.5 animate-spin text-copper" aria-hidden />
+                        Checking photo evidence…
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">You can still submit anytime</span>
+                    </div>
+                  ) : evidenceState.status === 'ready' && evidenceState.signature === evidenceDraftSignature ? (
+                    <div className="flex flex-col gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
+                            evidenceState.review.relevance === 'Supports the report'
+                              ? 'bg-success-soft text-success'
+                              : evidenceState.review.relevance === 'Partially supports the report'
+                                ? 'bg-accent-soft text-copper'
+                                : evidenceState.review.relevance === 'Doesn’t show the reported issue'
+                                  ? 'bg-warning-soft text-warning'
+                                  : 'bg-card text-muted-foreground',
+                          )}
+                        >
+                          <Eye className="size-3" aria-hidden />
+                          Relevance: {evidenceState.review.relevance}
+                        </span>
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold',
+                            evidenceState.review.imageIntegrity === 'No obvious signs of alteration'
+                              ? 'bg-success-soft text-success'
+                              : evidenceState.review.imageIntegrity === 'Possible alteration — staff review'
+                                ? 'bg-warning-soft text-warning'
+                                : 'bg-card text-muted-foreground',
+                          )}
+                        >
+                          <ShieldCheck className="size-3" aria-hidden />
+                          Image integrity: {evidenceState.review.imageIntegrity}
+                        </span>
+                      </div>
+
+                      <p className="leading-relaxed text-foreground">
+                        {evidenceState.review.reason || evidenceState.review.visibleObservations}
+                      </p>
+
+                      {evidenceState.review.suggestedNextStep && (
+                        <p className="rounded-lg bg-card/85 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                          <strong className="text-foreground">Suggestion:</strong>{' '}
+                          {evidenceState.review.suggestedNextStep}
+                        </p>
+                      )}
+                    </div>
+                  ) : evidenceState.status === 'error' ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex min-w-0 flex-1 flex-col gap-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-semibold text-foreground">Continue for staff review</p>
+                          <span className="rounded-full border border-border bg-card px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">
+                            Awaiting staff review
+                          </span>
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          AI photo review is unavailable. Your photo will be sent to staff when you submit.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void runEvidenceReview(evidenceDraftSignature, {
+                            imageDataUrl,
+                            title: title.trim(),
+                            description: description.trim(),
+                            location: combinedLocation,
+                            building,
+                          })
+                        }
+                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border bg-card px-3 text-[11px] font-semibold hover:bg-surface"
+                      >
+                        <RefreshCw className="size-3" aria-hidden />
+                        Retry
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                      <span className="inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="size-3.5 text-copper" aria-hidden />
+                        Preparing photo evidence check…
+                      </span>
+                      <span className="text-[11px]">Optional — won&apos;t block submission</span>
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               <button
@@ -721,7 +1010,7 @@ export function NewComplaintDialog({
                 className="flex items-center justify-center gap-2 rounded-xl border border-dashed bg-background px-4 py-4 text-xs font-medium text-muted-foreground transition-colors hover:border-copper hover:bg-surface/60 hover:text-foreground"
               >
                 <Camera className="size-4 text-copper" aria-hidden />
-                <span>Upload optional photo for intake assessment</span>
+                <span>Upload photo of the issue</span>
                 <Upload className="size-3.5" aria-hidden />
               </button>
             )}
