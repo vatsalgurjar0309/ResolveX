@@ -43,11 +43,14 @@ export interface ComplaintFeedback {
 export interface TriageAnalysis {
   category: string
   department: DepartmentName
+  displayDepartment?: string
   priority: Priority
+  priorityLabel?: string
   slaHours: number
   estimatedResolutionText: string
   escalationLevel?: string
   summary: string
+  executiveSummary?: string
   reasoning: string
   safetyRisk: boolean
   isEmergency: boolean

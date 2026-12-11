@@ -157,6 +157,7 @@ export function AiResolutionEngineShowcase() {
   const [locationText, setLocationText] = useState(sampleAiComplaints[0].location)
   const [completedSteps, setCompletedSteps] = useState(0)
   const [running, setRunning] = useState(false)
+  const [apiError, setApiError] = useState<string | null>(null)
   const [result, setResult] = useState<(TriageAnalysis & { engine?: string }) | null>(null)
 
   const runWorkflow = useCallback(async (textToAnalyze: string, locToAnalyze: string) => {
@@ -165,8 +166,10 @@ export function AiResolutionEngineShowcase() {
     const currentRun = ++runIdRef.current
 
     setRunning(true)
+    setApiError(null)
     setCompletedSteps(0)
 
+    let requestError: string | null = null
     const apiPromise = fetch('/api/triage', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -176,8 +179,18 @@ export function AiResolutionEngineShowcase() {
         details: cleanText,
       }),
     })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null)
+      .then(async (r) => {
+        const json = await r.json().catch(() => ({}))
+        if (!r.ok) {
+          requestError = json.error ?? `Resolvex Intelligence API error (${r.status})`
+          return null
+        }
+        return json
+      })
+      .catch((err) => {
+        requestError = err instanceof Error ? err.message : 'Unable to reach Resolvex Campus Intelligence Engine.'
+        return null
+      })
 
     // Step 1
     await new Promise((r) => setTimeout(r, 240))
@@ -187,6 +200,12 @@ export function AiResolutionEngineShowcase() {
     // Wait for API while advancing steps smoothly
     const [apiData] = await Promise.all([apiPromise, new Promise((r) => setTimeout(r, 260))])
     if (runIdRef.current !== currentRun) return
+    if (requestError) {
+      setApiError(requestError)
+      setResult(null)
+      setRunning(false)
+      return
+    }
     if (apiData) setResult(apiData)
     setCompletedSteps(2)
 
@@ -348,7 +367,14 @@ export function AiResolutionEngineShowcase() {
                       )}
                     </div>
 
-                    {!showCards ? (
+                    {apiError ? (
+                      <div className="flex min-h-[420px] flex-col justify-center gap-3 py-10 text-left">
+                        <div className="rounded-2xl bg-danger-soft/80 p-5 text-xs leading-relaxed text-danger">
+                          <p className="font-semibold uppercase tracking-wider">Resolvex Intelligence Notice</p>
+                          <p className="mt-2 font-mono break-words">{apiError}</p>
+                        </div>
+                      </div>
+                    ) : !showCards ? (
                       <div className="flex min-h-[420px] flex-col justify-center gap-4 py-10 text-center">
                         <p className="font-serif text-xl font-semibold text-foreground">
                           {running ? 'Processing decision signals…' : 'Press Run Analysis to inspect the decision breakdown.'}
@@ -377,7 +403,7 @@ export function AiResolutionEngineShowcase() {
                           <div className="rounded-2xl border border-border/75 bg-background p-4 shadow-[0_6px_16px_-10px_rgba(19,38,56,0.1)]">
                             <dt className="text-[11px] text-muted-foreground uppercase">Department</dt>
                             <dd className="mt-1 font-serif text-base font-semibold text-foreground">
-                              {result.department} Maintenance
+                              {result.displayDepartment ?? result.department}
                             </dd>
                           </div>
 

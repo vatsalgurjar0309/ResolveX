@@ -1,5 +1,5 @@
 import { formatNowLabel, fallbackHash } from '@/lib/auth-utils'
-import { computeEscalationTier } from '@/lib/ai-engine'
+import { computeEscalationTier } from '@/lib/intelligence/engine'
 import { departmentDirectory } from '@/lib/resolver'
 import {
   seedAccounts,
@@ -701,9 +701,9 @@ export async function createComplaintInSupabase(payload: {
       id: `${ticketId}-tl-2`,
       complaint_id: ticketId,
       stage: 'under_review',
-      label: 'Under Review (Gemini AI)',
+      label: 'Under Review (Resolvex Campus Intelligence Engine)',
       detail: payload.analysis.reasoning,
-      actor: 'CampusResolve AI',
+      actor: 'Resolvex Campus Intelligence Engine',
       actor_role: 'system',
       update_type: 'timeline',
       done: true,

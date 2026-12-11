@@ -11,7 +11,6 @@ import {
   Mic,
   PencilLine,
   PhoneOff,
-  Play,
   Radio,
   RotateCw,
   Send,
@@ -23,8 +22,13 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { campusBuildings, type TriageAnalysis, type VoiceLanguage } from '@/lib/types'
-import type { FullAiAnalysis, VoiceIntakeApiResponse } from '@/lib/ai/gemini-service'
-import type { DynamicVoiceSlot, VoiceCollectedFields, VoiceTurn } from '@/lib/voice-intake-engine'
+import type {
+  IntelligenceDebugTrace,
+  IntelligenceTicketAnalysis,
+  VoiceCollectedFields,
+  VoiceIntakeApiResponse,
+  VoiceTurn,
+} from '@/lib/intelligence/engine'
 import { PriorityLabel } from '@/components/cas-ui'
 
 type VoicePhase =
@@ -65,33 +69,36 @@ interface SpeechRecognitionInstance {
   abort?: () => void
 }
 
-const QUICK_SCENARIOS = [
-  {
-    id: 'wifi',
-    label: 'English: Hostel B WiFi',
-    steps: [
-      'WiFi is not working in hostel block B.',
-      'Second floor.',
-      'Around fifty.',
-    ],
-  },
+const DEMO_PROMPTS = [
   {
     id: 'sparks',
-    label: 'Hinglish: Room 214 Sparks',
-    steps: [
-      'Room 214 ke paas switchboard mein sparks aa rahe hain.',
-      'Yes smoke aa raha hai.',
-      'Yes, generate emergency complaint.',
-    ],
+    label: 'Block C Switchboard Sparks',
+    prompt: 'There are sparks coming from the switchboard near Hostel Block C Room 214 and smoke is visible.',
   },
   {
-    id: 'tank',
+    id: 'wifi-hi',
+    label: 'Hinglish: Block B WiFi',
+    prompt: 'Hostel block B ke second floor par WiFi kaam nahi kar raha hai aur 50 students affect ho rahe hain.',
+  },
+  {
+    id: 'id-card',
+    label: 'Lost Student ID Card',
+    prompt: 'I lost my student ID card.',
+  },
+  {
+    id: 'water-leak',
+    label: 'Boys Hostel Water Leak',
+    prompt: 'There is water leakage near the boys hostel.',
+  },
+  {
+    id: 'projector',
+    label: 'Lecture Hall 4 Projector',
+    prompt: 'The projector in lecture hall 4 is not working.',
+  },
+  {
+    id: 'water-smell',
     label: 'Water Tank Foul Smell',
-    steps: [
-      'There is a foul smell coming from the hostel water tank.',
-      'Block C.',
-      'Yes, drinking water smells bad and is unusable.',
-    ],
+    prompt: 'There is a foul smell coming from the water tank.',
   },
 ] as const
 
@@ -154,26 +161,24 @@ export function VoiceAssistantDialog({
   const [callSeconds, setCallSeconds] = useState(0)
   const [voiceLang, setVoiceLang] = useState<VoiceLanguage>('en-IN')
   const [audioEnabled, setAudioEnabled] = useState(true)
-  const [fallbackMode, setFallbackMode] = useState(false)
+  const [textInputMode, setTextInputMode] = useState(false)
   const [recordingClip, setRecordingClip] = useState(false)
   const [statusNotice, setStatusNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [typedReply, setTypedReply] = useState('')
   const [liveCaption, setLiveCaption] = useState('')
   const [operatorPrompt, setOperatorPrompt] = useState(
-    'Hello, I am your Resolvex Helpdesk Operator. Tap the microphone when ready and describe your issue.',
+    'Hello, I am the Resolvex Campus Intelligence Engine. Tap the microphone when ready and describe your issue.',
   )
   const [speaking, setSpeaking] = useState(false)
-  const [aiEngine, setAiEngine] = useState<'gemini' | 'local-fallback'>('local-fallback')
 
   // Dynamic Conversation Memory
   const [history, setHistory] = useState<VoiceTurn[]>([])
   const [collected, setCollected] = useState<Partial<VoiceCollectedFields>>({})
-  const [lastAskedSlot, setLastAskedSlot] = useState<DynamicVoiceSlot | undefined>('issue')
   const [emergencyDetected, setEmergencyDetected] = useState(false)
   const [emergencySignals, setEmergencySignals] = useState<string[]>([])
   const [analysisStepIdx, setAnalysisStepIdx] = useState(0)
-  const [analysis, setAnalysis] = useState<FullAiAnalysis | null>(null)
+  const [analysis, setAnalysis] = useState<IntelligenceTicketAnalysis | null>(null)
   const [createdTicketId, setCreatedTicketId] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [bars, setBars] = useState<number[]>(() => Array.from({ length: 24 }, () => 16))
@@ -185,17 +190,13 @@ export function VoiceAssistantDialog({
   const [editDetails, setEditDetails] = useState('')
   const [editEmergency, setEditEmergency] = useState(false)
 
-  const [activeScenarioId, setActiveScenarioId] = useState<string | null>(null)
-  const [activeScenarioStep, setActiveScenarioStep] = useState(0)
-
   const persistVoiceSession = useCallback(
     async (
       confirmationStatus: 'pending_review' | 'confirmed' | 'cancelled',
       linkedComplaintId: string | null = null,
       overrideHistory?: VoiceTurn[],
       overrideCollected?: Partial<VoiceCollectedFields>,
-      overrideAnalysis?: FullAiAnalysis | null,
-      overrideEngine?: 'gemini' | 'local-fallback',
+      overrideAnalysis?: IntelligenceTicketAnalysis | null,
     ) => {
       try {
         const hist = overrideHistory ?? history
@@ -222,14 +223,14 @@ export function VoiceAssistantDialog({
               safetyRisk: Boolean(ana?.safetyRisk || emergencyDetected),
             },
             userConfirmationStatus: confirmationStatus,
-            engine: overrideEngine ?? aiEngine,
+            engine: 'resolvex-campus-intelligence-engine',
           }),
         })
       } catch (err) {
         debugVoice('voiceSessionPersist:error', err)
       }
     },
-    [history, collected, analysis, editTitle, editBuilding, emergencyDetected, aiEngine],
+    [history, collected, analysis, editTitle, editBuilding, emergencyDetected],
   )
 
   const stopSpeechHardware = useCallback(() => {
@@ -326,27 +327,23 @@ export function VoiceAssistantDialog({
     }
     setPhase('ready')
     setCallSeconds(0)
-    setFallbackMode(false)
+    setTextInputMode(false)
     setStatusNotice(null)
     setError(null)
     setLiveCaption('')
     setTypedReply('')
     setOperatorPrompt(
-      'Hello, I am your Resolvex Helpdesk Operator. Tap the microphone when ready and describe your issue.',
+      'Hello, I am the Resolvex Campus Intelligence Engine. Tap the microphone when ready and describe your issue.',
     )
     setSpeaking(false)
-    setAiEngine('local-fallback')
     setHistory([])
     setCollected({})
-    setLastAskedSlot('issue')
     setEmergencyDetected(false)
     setEmergencySignals([])
     setAnalysisStepIdx(0)
     setAnalysis(null)
     setCreatedTicketId(null)
     setSubmitting(false)
-    setActiveScenarioId(null)
-    setActiveScenarioStep(0)
   }, [stopSpeechHardware])
 
   useEffect(() => {
@@ -415,7 +412,7 @@ export function VoiceAssistantDialog({
       isSubmittingRef.current = true
       desiredListeningRef.current = false
       stopSpeechHardware()
-      debugVoice('utterance:submit', { cleaned, lastAskedSlot, collected })
+      debugVoice('utterance:submit', { cleaned, collected })
 
       setError(null)
       setStatusNotice(null)
@@ -434,34 +431,28 @@ export function VoiceAssistantDialog({
             utterance: cleaned,
             history,
             collected,
-            lastAskedSlot,
             languageHint: voiceLang,
           }),
         })
 
         const data = (await res.json()) as VoiceIntakeApiResponse & { error?: string }
         if (!res.ok) {
-          throw new Error(data.error ?? 'Operator intake service failed to process that turn.')
+          throw new Error(data.error ?? `Resolvex Intelligence API error (${res.status})`)
         }
 
-        debugVoice('intake:response', {
-          status: data.status,
-          targetSlot: data.targetSlot,
-          topic: data.collected.domainTopic,
-          building: data.collected.building,
-          emergencyDetected: data.emergencyDetected,
-          engine: data.engine,
-        })
+        if (data.debugTrace) {
+          console.info('[ResolvexVoice][IntelligenceEngine] transcript:', data.debugTrace.userTranscript)
+          console.info('[ResolvexVoice][IntelligenceEngine] scenario:', data.debugTrace.matchedScenario)
+          console.info('[ResolvexVoice][IntelligenceEngine] parsed ticket data:', data.debugTrace.parsedTicketData)
+        }
 
         const nextHistory: VoiceTurn[] = [
           ...history,
           { speaker: 'student', text: cleaned },
           { speaker: 'operator', text: data.nextQuestion },
         ]
-        setAiEngine(data.engine)
         setHistory(nextHistory)
         setCollected(data.collected)
-        setLastAskedSlot(data.targetSlot)
         setEmergencyDetected(data.emergencyDetected)
         setEmergencySignals(data.emergencySignals ?? [])
         setOperatorPrompt(data.nextQuestion)
@@ -488,7 +479,7 @@ export function VoiceAssistantDialog({
           setLiveCaption('')
           setPhase('review')
 
-          void persistVoiceSession('pending_review', null, nextHistory, data.collected, data.analysis, data.engine)
+          void persistVoiceSession('pending_review', null, nextHistory, data.collected, data.analysis)
         } else {
           setLiveCaption('')
           setPhase('responding')
@@ -496,19 +487,19 @@ export function VoiceAssistantDialog({
         }
       } catch (err) {
         debugVoice('intake:error', err)
-        setError(err instanceof Error ? err.message : 'Unable to reach Resolvex operator API.')
+        setError(err instanceof Error ? err.message : 'Unable to reach Resolvex Campus Intelligence Engine.')
         setPhase('ready')
       } finally {
         isSubmittingRef.current = false
       }
     },
-    [stopSpeechHardware, lastAskedSlot, collected, history, voiceLang, speakOperatorLine, persistVoiceSession],
+    [stopSpeechHardware, collected, history, voiceLang, speakOperatorLine, persistVoiceSession],
   )
 
   const verifyMicrophonePermission = useCallback(async (): Promise<{ ok: boolean; errorMsg?: string }> => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       debugVoice('mic:unsupported', 'navigator.mediaDevices.getUserMedia missing')
-      return { ok: false, errorMsg: 'Microphone API is unavailable in this browser. Switched to Fallback Text Mode.' }
+      return { ok: false, errorMsg: 'Microphone API is unavailable in this browser. Switched to Text Input Mode.' }
     }
 
     try {
@@ -518,7 +509,7 @@ export function VoiceAssistantDialog({
         if (status.state === 'denied') {
           return {
             ok: false,
-            errorMsg: 'Microphone access is blocked in Chrome site settings. Allow Microphone next to the address bar or use Fallback Mode below.',
+            errorMsg: 'Microphone access is blocked in Chrome site settings. Allow Microphone next to the address bar or use Text Input Mode below.',
           }
         }
       }
@@ -544,18 +535,18 @@ export function VoiceAssistantDialog({
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
         return {
           ok: false,
-          errorMsg: 'Microphone permission was denied. Enable mic permission in browser settings or use Fallback Mode below.',
+          errorMsg: 'Microphone permission was denied. Enable mic permission in browser settings or use Text Input Mode below.',
         }
       }
       if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
         return {
           ok: false,
-          errorMsg: 'No active microphone hardware detected. Switched to Fallback Input Mode.',
+          errorMsg: 'No active microphone hardware detected. Switched to Text Input Mode.',
         }
       }
       return {
         ok: false,
-        errorMsg: 'Could not initialize microphone hardware. Switched to Fallback Input Mode.',
+        errorMsg: 'Could not initialize microphone hardware. Switched to Text Input Mode.',
       }
     }
   }, [])
@@ -615,9 +606,9 @@ export function VoiceAssistantDialog({
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
           desiredListeningRef.current = false
           stopSpeechHardware()
-          setFallbackMode(true)
+          setTextInputMode(true)
           setPhase('ready')
-          setError('Microphone permission denied. Enable Microphone in browser settings or use Fallback Mode below.')
+          setError('Microphone permission denied. Enable Microphone in browser settings or use Text Input Mode below.')
           return
         }
 
@@ -637,15 +628,15 @@ export function VoiceAssistantDialog({
             return
           }
 
-          debugVoice('sr:networkFallbackActivated', 'Switching to Fallback Mode after retries failed')
+          debugVoice('sr:networkTextModeActivated', 'Switching to Text Input Mode after retries failed')
           desiredListeningRef.current = false
           speechCloudBlockedRef.current = true
           stopSpeechHardware()
-          setFallbackMode(true)
+          setTextInputMode(true)
           setPhase('ready')
           setError(null)
           setStatusNotice(
-            'Browser speech endpoint unreachable ("network"). Fallback Mode enabled — type naturally or tap Retry once online.',
+            'Browser speech service unavailable. Text Input Mode enabled — type naturally or tap Retry once ready.',
           )
           return
         }
@@ -656,9 +647,9 @@ export function VoiceAssistantDialog({
 
         desiredListeningRef.current = false
         stopSpeechHardware()
-        setFallbackMode(true)
+        setTextInputMode(true)
         setPhase('ready')
-        setStatusNotice(`Speech capture interrupted (${ev.error}). Switched to Fallback Mode — tap Retry or type below.`)
+        setStatusNotice(`Speech capture interrupted (${ev.error}). Switched to Text Input Mode — tap Retry or type below.`)
       }
 
       rec.onend = () => {
@@ -697,10 +688,10 @@ export function VoiceAssistantDialog({
         debugVoice('sr:startThrow', err)
         desiredListeningRef.current = false
         stopSpeechHardware()
-        setFallbackMode(true)
+        setTextInputMode(true)
         setPhase('ready')
         if (!autoTriggered) {
-          setStatusNotice('Speech capture unavailable — Fallback Mode active below.')
+          setStatusNotice('Speech capture unavailable — Text Input Mode active below.')
         }
       }
     },
@@ -738,14 +729,14 @@ export function VoiceAssistantDialog({
       const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition
 
       if (!SpeechRec || speechCloudBlockedRef.current) {
-        debugVoice('mic:usingFallbackMode', { hasSpeechRec: Boolean(SpeechRec), blocked: speechCloudBlockedRef.current })
-        setFallbackMode(true)
+        debugVoice('mic:usingTextMode', { hasSpeechRec: Boolean(SpeechRec), blocked: speechCloudBlockedRef.current })
+        setTextInputMode(true)
         setPhase('ready')
         if (!autoTriggered) {
           setStatusNotice(
             SpeechRec
-              ? 'Fallback Mode is active. Type below or tap Retry to attempt browser speech again.'
-              : 'Browser SpeechRecognition is unsupported here. Switched to Fallback Text Mode below.',
+              ? 'Text Input Mode is active. Type below or tap Retry to attempt browser speech again.'
+              : 'Browser SpeechRecognition is unsupported here. Switched to Text Input Mode below.',
           )
         }
         return
@@ -753,9 +744,9 @@ export function VoiceAssistantDialog({
 
       const perm = await verifyMicrophonePermission()
       if (!perm.ok) {
-        setFallbackMode(true)
+        setTextInputMode(true)
         setPhase('ready')
-        setError(perm.errorMsg ?? 'Microphone unavailable. Switched to Fallback Mode.')
+        setError(perm.errorMsg ?? 'Microphone unavailable. Switched to Text Input Mode.')
         return
       }
 
@@ -843,13 +834,13 @@ export function VoiceAssistantDialog({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ audioBase64: base64, mimeType }),
           })
-          const json = (await res.json()) as { ok: boolean; transcript?: string }
+          const json = (await res.json()) as { ok: boolean; transcript?: string; error?: string }
           debugVoice('clip:transcribeResult', json)
-          if (json.ok && json.transcript) {
+          if (res.ok && json.ok && json.transcript) {
             await submitStudentUtterance(json.transcript)
           } else {
             setPhase('ready')
-            setStatusNotice('Audio clip captured; Gemini audio transcription awaits billing activation. Please type below.')
+            setStatusNotice(json.error ?? 'Use live browser speech or Text Input Mode below.')
           }
         } catch {
           setPhase('ready')
@@ -876,28 +867,17 @@ export function VoiceAssistantDialog({
     await submitStudentUtterance(text)
   }
 
-  async function runScenarioNextStep(scenarioId: string) {
-    const scenario = QUICK_SCENARIOS.find((s) => s.id === scenarioId)
-    if (!scenario) return
-    const isFresh = activeScenarioId !== scenarioId
-    const stepIdx = isFresh ? 0 : activeScenarioStep
-    if (stepIdx >= scenario.steps.length) return
-
-    setActiveScenarioId(scenarioId)
-    setActiveScenarioStep(stepIdx + 1)
-    await submitStudentUtterance(scenario.steps[stepIdx])
-  }
-
   async function handleReanalyzeEdits(e: React.FormEvent) {
     e.preventDefault()
     setSubmitting(true)
     setError(null)
     try {
       const combinedLocation = editSpot.trim() ? `${editBuilding} · ${editSpot.trim()}` : editBuilding
-      const res = await fetch('/api/triage', {
+      const res = await fetch('/api/voice-intake', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          mode: 'reanalyze',
           title: editTitle.trim(),
           location: combinedLocation,
           details: editDetails.trim(),
@@ -905,8 +885,21 @@ export function VoiceAssistantDialog({
           languageHint: voiceLang,
         }),
       })
-      const nextAnalysis = await res.json()
-      if (!res.ok) throw new Error(nextAnalysis.error ?? 'Could not update classification.')
+      const json = (await res.json()) as {
+        ok?: boolean
+        analysis?: IntelligenceTicketAnalysis
+        debugTrace?: IntelligenceDebugTrace
+        error?: string
+      }
+      if (!res.ok || !json.analysis) {
+        throw new Error(json.error ?? `Resolvex classification update failed (${res.status}).`)
+      }
+      if (json.debugTrace) {
+        console.info('[ResolvexVoice][IntelligenceEngine] transcript:', json.debugTrace.userTranscript)
+        console.info('[ResolvexVoice][IntelligenceEngine] scenario:', json.debugTrace.matchedScenario)
+        console.info('[ResolvexVoice][IntelligenceEngine] parsed ticket data:', json.debugTrace.parsedTicketData)
+      }
+      const nextAnalysis = json.analysis
       const updatedCollected: Partial<VoiceCollectedFields> = {
         ...collected,
         title: editTitle.trim(),
@@ -920,9 +913,9 @@ export function VoiceAssistantDialog({
       setCollected(updatedCollected)
       setEmergencyDetected(Boolean(editEmergency || nextAnalysis.isEmergency))
       setPhase('review')
-      void persistVoiceSession('pending_review', null, history, updatedCollected, nextAnalysis, aiEngine)
+      void persistVoiceSession('pending_review', null, history, updatedCollected, nextAnalysis)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save edits.')
+      setError(err instanceof Error ? err.message : 'Unable to save edits via Resolvex Campus Intelligence Engine.')
     } finally {
       setSubmitting(false)
     }
@@ -949,11 +942,11 @@ export function VoiceAssistantDialog({
         analysis,
       })
 
-      await persistVoiceSession('confirmed', id, history, collected, analysis, aiEngine)
+      await persistVoiceSession('confirmed', id, history, collected, analysis)
 
       setCreatedTicketId(id ?? 'Logged')
       setPhase('submitted')
-      speakOperatorLine(`Ticket confirmed and dispatched to ${analysis.department}.`, voiceLang, false)
+      speakOperatorLine(`Ticket confirmed and dispatched to ${analysis.displayDepartment ?? analysis.department}.`, voiceLang, false)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not submit complaint.')
       setPhase('review')
@@ -993,13 +986,6 @@ export function VoiceAssistantDialog({
                       ? 'Ticket Dispatched'
                       : 'Operator Connected'
 
-  const nextDemoStepText = useMemo(() => {
-    if (!activeScenarioId) return null
-    const sc = QUICK_SCENARIOS.find((s) => s.id === activeScenarioId)
-    if (!sc || activeScenarioStep >= sc.steps.length) return null
-    return { scenario: sc, nextLine: sc.steps[activeScenarioStep], stepNum: activeScenarioStep + 1 }
-  }, [activeScenarioId, activeScenarioStep])
-
   const isCallProcessing =
     phase === 'processing' || phase === 'transcribing' || phase === 'thinking' || phase === 'analyzing' || phase === 'generating'
 
@@ -1007,16 +993,15 @@ export function VoiceAssistantDialog({
     const facts: { label: string; value: string }[] = []
     if (collected.issueSummary) facts.push({ label: 'Issue', value: collected.issueSummary })
     if (collected.locationCombined) facts.push({ label: 'Location', value: collected.locationCombined })
+    if (collected.displayDepartment) facts.push({ label: 'Department', value: collected.displayDepartment })
+    if (collected.severityNote) facts.push({ label: 'Severity', value: collected.severityNote })
+    if (collected.smokeVisible !== undefined && collected.smokeVisible !== null) {
+      facts.push({ label: 'Smoke', value: collected.smokeVisible ? 'Visible' : 'None visible' })
+    }
+    if (collected.evacuationRequired !== undefined && collected.evacuationRequired !== null) {
+      facts.push({ label: 'Evacuation', value: collected.evacuationRequired ? 'Required' : 'Not required' })
+    }
     if (collected.startedWhen) facts.push({ label: 'Started', value: collected.startedWhen })
-    if (collected.visibleSmokeOrFire !== undefined && collected.visibleSmokeOrFire !== null) {
-      facts.push({ label: 'Smoke/Fire', value: collected.visibleSmokeOrFire ? 'Visible' : 'None visible' })
-    }
-    if (collected.classAffected !== undefined && collected.classAffected !== null) {
-      facts.push({ label: 'Class Impact', value: collected.classAffected ? 'Affected' : 'Not affected' })
-    }
-    if (collected.waterContaminated !== undefined && collected.waterContaminated !== null) {
-      facts.push({ label: 'Supply', value: collected.waterContaminated ? 'Contaminated' : 'Normal' })
-    }
     if (collected.affectedArea) facts.push({ label: 'Affected', value: collected.affectedArea })
     return facts
   }, [collected])
@@ -1046,10 +1031,10 @@ export function VoiceAssistantDialog({
           </span>
           <div>
             <p className="text-[11px] font-semibold tracking-[0.18em] text-copper uppercase">
-              Talk To Resolvex · Helpdesk Call
+              Resolvex Campus Intelligence Engine
             </p>
             <p className="text-xs text-muted-foreground tabular-nums">
-              {fallbackMode ? 'Fallback Mode' : 'Web Speech API'} · {formatDuration(callSeconds)}
+              {textInputMode ? 'Text Input Mode' : 'Voice Call Active'} · {formatDuration(callSeconds)}
             </p>
           </div>
         </div>
@@ -1295,7 +1280,7 @@ export function VoiceAssistantDialog({
                     Retry
                   </button>
 
-                  {fallbackMode && (
+                  {textInputMode && (
                     <button
                       type="button"
                       onClick={() => void handleToggleClipRecording()}
@@ -1313,11 +1298,11 @@ export function VoiceAssistantDialog({
 
                   <button
                     type="button"
-                    onClick={() => setFallbackMode((v) => !v)}
-                    aria-label="Toggle fallback text mode"
+                    onClick={() => setTextInputMode((v) => !v)}
+                    aria-label="Toggle text input mode"
                     className={cn(
                       'flex size-11 items-center justify-center rounded-full bg-surface text-muted-foreground transition-colors hover:text-foreground',
-                      fallbackMode && 'bg-card text-foreground shadow-sm',
+                      textInputMode && 'bg-card text-foreground shadow-sm',
                     )}
                   >
                     <Keyboard className="size-4" aria-hidden />
@@ -1329,12 +1314,12 @@ export function VoiceAssistantDialog({
                     ? 'Listening live (EN / हिन्दी / Hinglish)… Pause or tap Mic when done'
                     : phase === 'responding'
                       ? 'Operator speaking… auto-listening resumes shortly'
-                      : fallbackMode
-                        ? 'Fallback Text Mode — type below or tap Retry for microphone'
+                      : textInputMode
+                        ? 'Text Input Mode — type below or tap Retry for microphone'
                         : 'Tap the microphone to activate live voice capture'}
                 </p>
 
-                {fallbackMode && (
+                {textInputMode && (
                   <form onSubmit={handleTypedSend} className="mt-1 flex w-full max-w-md gap-2">
                     <input
                       value={typedReply}
@@ -1353,31 +1338,20 @@ export function VoiceAssistantDialog({
                   </form>
                 )}
 
-                {nextDemoStepText ? (
-                  <button
-                    type="button"
-                    onClick={() => void runScenarioNextStep(nextDemoStepText.scenario.id)}
-                    className="mt-1 inline-flex items-center gap-2 rounded-full bg-accent-soft/75 px-4 py-2 text-xs font-semibold text-copper transition-colors hover:bg-accent-soft"
-                  >
-                    <Play className="size-3 fill-copper" aria-hidden />
-                    Next Caller Phrase ({nextDemoStepText.stepNum}): &ldquo;{nextDemoStepText.nextLine}&rdquo;
-                  </button>
-                ) : (
-                  history.length === 0 && (
-                    <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
-                      <span className="text-[11px] text-muted-foreground">Test Conversations:</span>
-                      {QUICK_SCENARIOS.map((sc) => (
-                        <button
-                          key={sc.id}
-                          type="button"
-                          onClick={() => void runScenarioNextStep(sc.id)}
-                          className="rounded-full bg-surface/75 px-3 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-surface"
-                        >
-                          {sc.label}
-                        </button>
-                      ))}
-                    </div>
-                  )
+                {history.length === 0 && (
+                  <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+                    <span className="text-[11px] text-muted-foreground">Sample Voice Prompts:</span>
+                    {DEMO_PROMPTS.map((demo) => (
+                      <button
+                        key={demo.id}
+                        type="button"
+                        onClick={() => void submitStudentUtterance(demo.prompt)}
+                        className="rounded-full bg-surface/75 px-3 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-surface"
+                      >
+                        {demo.label}
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
             )}
@@ -1403,7 +1377,8 @@ export function VoiceAssistantDialog({
                 {collected.title || collected.issueSummary || editTitle}
               </h2>
               <p className="text-xs leading-relaxed text-muted-foreground sm:text-sm">
-                <strong className="font-semibold text-foreground">Summary:</strong> {analysis.summary}
+                <strong className="font-semibold text-foreground">Executive Summary:</strong>{' '}
+                {analysis.executiveSummary ?? analysis.summary}
               </p>
             </div>
 
@@ -1416,14 +1391,19 @@ export function VoiceAssistantDialog({
               <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
                 <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Department</dt>
                 <dd className="mt-1 text-sm font-semibold text-foreground">
-                  {analysis.department} · {analysis.owner}
+                  {analysis.displayDepartment ?? analysis.department} · {analysis.owner}
                 </dd>
               </div>
 
               <div className="rounded-2xl bg-surface/55 px-5 py-3.5">
                 <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Priority</dt>
-                <dd className="mt-1">
+                <dd className="mt-1 flex items-center gap-2">
                   <PriorityLabel priority={analysis.priority} pill />
+                  {analysis.priorityLabel && analysis.priorityLabel.toLowerCase() === 'emergency' && (
+                    <span className="rounded-full bg-danger px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-white uppercase">
+                      Emergency
+                    </span>
+                  )}
                 </dd>
               </div>
 

@@ -14,7 +14,7 @@ const voiceSessionSchema = z.object({
   aiAnalysis: z.record(z.string(), z.unknown()).optional().default({}),
   generatedTicket: z.record(z.string(), z.unknown()).optional().default({}),
   userConfirmationStatus: z.enum(['pending_review', 'confirmed', 'cancelled']),
-  engine: z.string().max(40).optional().default('gemini'),
+  engine: z.string().max(64).optional().default('resolvex-campus-intelligence-engine'),
 })
 
 export async function POST(req: Request) {

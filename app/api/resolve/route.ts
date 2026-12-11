@@ -1,19 +1,27 @@
-import { getServerSession } from '@/lib/auth-session'
-import { generateStaffWorkPlan } from '@/lib/ai/gemini-service'
-import { ticketInputSchema } from '@/lib/resolver'
+import { NextResponse } from 'next/server'
+import { z } from 'zod'
+import { generateStaffWorkPlanOffline } from '@/lib/intelligence/engine'
 
-export const maxDuration = 30
+const resolveSchema = z.object({
+  id: z.string().trim().min(1),
+  title: z.string().trim().min(1),
+  location: z.string().trim().optional().default('Main Campus'),
+  category: z.string().trim().optional().default('General Campus Support'),
+  department: z.enum(['Electrical', 'Plumbing', 'IT', 'Hostel', 'Administration', 'Security']),
+  priority: z.enum(['critical', 'high', 'medium', 'low']),
+})
 
 export async function POST(req: Request) {
-  const session = await getServerSession()
-  if (!session || (session.role !== 'staff' && session.role !== 'admin')) {
-    return Response.json({ error: 'Staff or Admin authentication required.' }, { status: 403 })
+  try {
+    const json = await req.json()
+    const parsed = resolveSchema.safeParse(json)
+    if (!parsed.success) {
+      return NextResponse.json({ error: 'Invalid work-plan request payload.' }, { status: 400 })
+    }
+    const plan = generateStaffWorkPlanOffline(parsed.data)
+    return NextResponse.json(plan)
+  } catch (err) {
+    console.error('[ResolvexIntelligence][/api/resolve] Unexpected error:', err)
+    return NextResponse.json({ error: 'Unable to prepare staff work plan.' }, { status: 500 })
   }
-
-  const parsed = ticketInputSchema.safeParse(await req.json().catch(() => null))
-  if (!parsed.success) {
-    return Response.json({ error: 'Invalid ticket payload.' }, { status: 400 })
-  }
-  const plan = await generateStaffWorkPlan(parsed.data)
-  return Response.json(plan)
 }

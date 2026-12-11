@@ -13,7 +13,7 @@ import {
   Star,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import type { StaffWorkRecommendation } from '@/lib/ai/gemini-service'
+import type { StaffWorkRecommendation } from '@/lib/intelligence/engine'
 import { departmentList } from '@/lib/resolver'
 import { useCampus } from '@/lib/store'
 import { priorityMeta, type Complaint, type DepartmentName } from '@/lib/types'

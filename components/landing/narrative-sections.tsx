@@ -220,7 +220,7 @@ const workflowSteps = [
     previewTag: 'SIGNAL EXTRACTION',
     previewTitle: 'Detected: Electrical Hazard / Sparking + Burning Odor',
     previewMeta: 'Confidence: 96% · 14 similar historical patterns checked',
-    owner: 'Gemini NLP Engine',
+    owner: 'Resolvex Campus Intelligence Engine',
     sla: '< 1s Analysis',
   },
   {
