@@ -1,0 +1,1448 @@
+import { formatNowLabel, fallbackHash } from '@/lib/auth-utils'
+import { computeEscalationTier } from '@/lib/ai-engine'
+import { departmentDirectory } from '@/lib/resolver'
+import {
+  seedAccounts,
+  seedCategories,
+  seedComplaints,
+  seedDepartments,
+  seedNotifications,
+  seedStaff,
+} from '@/lib/seed'
+import { getSupabaseServer, getSupabaseEnvStatus } from '@/lib/supabase/server'
+import type {
+  CampusNotification,
+  CategoryConfig,
+  Complaint,
+  ComplaintFeedback,
+  ComplaintRemark,
+  DepartmentConfig,
+  DepartmentName,
+  EscalationTier,
+  Priority,
+  StaffMember,
+  Status,
+  TimelineEvent,
+  TimelineStage,
+  TriageAnalysis,
+  UserAccount,
+  UserRole,
+} from '@/lib/types'
+
+export interface EscalationRecord {
+  id: string
+  complaintId: string
+  tier: 1 | 2 | 3
+  escalatedTo: string
+  reason: string
+  hoursElapsed: number
+  resolved: boolean
+  createdAt: string
+}
+
+export interface CampusBootstrapResult {
+  configured: boolean
+  missingEnv: string[]
+  schemaReady: boolean
+  schemaError?: string
+  emptyDatabase: boolean
+  users: Omit<UserAccount, 'passwordHash'>[]
+  departments: DepartmentConfig[]
+  staff: StaffMember[]
+  categories: CategoryConfig[]
+  complaints: Complaint[]
+  notifications: CampusNotification[]
+  escalations: EscalationRecord[]
+}
+
+function formatTs(iso?: string | null): string {
+  if (!iso) return 'Just now'
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(new Date(iso))
+  } catch {
+    return iso
+  }
+}
+
+export async function fetchCampusBootstrap(): Promise<CampusBootstrapResult> {
+  const envStatus = getSupabaseEnvStatus()
+  const sb = getSupabaseServer()
+
+  if (!sb) {
+    return {
+      configured: false,
+      missingEnv: envStatus.missing,
+      schemaReady: false,
+      emptyDatabase: true,
+      users: [],
+      departments: [],
+      staff: [],
+      categories: [],
+      complaints: [],
+      notifications: [],
+      escalations: [],
+    }
+  }
+
+  const [usersRes, deptsRes, staffRes, catsRes, complaintsRes, updatesRes, notifsRes, feedbackRes, escalationsRes] =
+    await Promise.all([
+      sb
+        .from('users')
+        .select('id, name, email, role, roll_no, program, department_name, title, is_principal')
+        .order('created_at', { ascending: true }),
+      sb.from('departments').select('*').order('name', { ascending: true }),
+      sb.from('staff').select('*').order('name', { ascending: true }),
+      sb.from('complaint_categories').select('*').order('name', { ascending: true }),
+      sb.from('complaints').select('*').order('created_at', { ascending: false }),
+      sb.from('complaint_updates').select('*').order('created_at', { ascending: true }),
+      sb.from('notifications').select('*').order('created_at', { ascending: false }).limit(60),
+      sb.from('feedback').select('*'),
+      sb.from('escalations').select('*').order('created_at', { ascending: false }),
+    ])
+
+  const firstError =
+    usersRes.error ||
+    deptsRes.error ||
+    staffRes.error ||
+    catsRes.error ||
+    complaintsRes.error ||
+    updatesRes.error ||
+    notifsRes.error ||
+    feedbackRes.error ||
+    escalationsRes.error
+
+  if (firstError) {
+    return {
+      configured: true,
+      missingEnv: [],
+      schemaReady: false,
+      schemaError: firstError.message,
+      emptyDatabase: true,
+      users: [],
+      departments: [],
+      staff: [],
+      categories: [],
+      complaints: [],
+      notifications: [],
+      escalations: [],
+    }
+  }
+
+  const users: Omit<UserAccount, 'passwordHash'>[] = (usersRes.data ?? []).map((u) => ({
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    role: u.role as UserRole,
+    rollNo: u.roll_no ?? undefined,
+    program: u.program ?? undefined,
+    department: (u.department_name as DepartmentName) ?? undefined,
+    title: u.title ?? undefined,
+    isPrincipal: Boolean(u.is_principal),
+  }))
+
+  const departments: DepartmentConfig[] = (deptsRes.data ?? []).map((d) => ({
+    id: d.id,
+    name: d.name as DepartmentName,
+    headName: d.head_name,
+    headEmail: d.head_email,
+    defaultSlaHours: Number(d.default_sla_hours),
+    active: Boolean(d.active),
+    description: d.description ?? '',
+  }))
+
+  const staff: StaffMember[] = (staffRes.data ?? []).map((s) => ({
+    id: s.id,
+    name: s.name,
+    email: s.email,
+    department: s.department as DepartmentName,
+    designation: s.designation,
+    active: Boolean(s.active),
+    resolvedCount: Number(s.resolved_count),
+    avgResolutionHours: Number(s.avg_resolution_hours),
+    rating: Number(s.rating),
+  }))
+
+  const categories: CategoryConfig[] = (catsRes.data ?? []).map((c) => ({
+    id: c.id,
+    name: c.name,
+    defaultDepartment: c.default_department as DepartmentName,
+    defaultPriority: c.default_priority as Priority,
+    active: Boolean(c.active),
+  }))
+
+  const updatesByComplaint = new Map<string, typeof updatesRes.data>()
+  for (const row of updatesRes.data ?? []) {
+    const arr = updatesByComplaint.get(row.complaint_id) ?? []
+    arr.push(row)
+    updatesByComplaint.set(row.complaint_id, arr)
+  }
+
+  const feedbackByComplaint = new Map<string, ComplaintFeedback>()
+  for (const fb of feedbackRes.data ?? []) {
+    feedbackByComplaint.set(fb.complaint_id, {
+      staffRating: Number(fb.staff_rating),
+      resolutionSatisfaction: fb.resolution_satisfaction as ComplaintFeedback['resolutionSatisfaction'],
+      serviceQualityFeedback: fb.service_quality_feedback,
+      submittedAt: formatTs(fb.created_at),
+    })
+  }
+
+  const complaints: Complaint[] = (complaintsRes.data ?? []).map((c) => {
+    const rawUpdates = updatesByComplaint.get(c.id) ?? []
+    const timeline: TimelineEvent[] = rawUpdates
+      .filter((u) => u.update_type === 'timeline')
+      .map((u) => ({
+        id: u.id,
+        stage: u.stage as TimelineStage,
+        label: u.label,
+        detail: u.detail ?? undefined,
+        actor: u.actor,
+        at: u.done ? formatTs(u.created_at) : 'Pending',
+        done: Boolean(u.done),
+      }))
+
+    const remarks: ComplaintRemark[] = rawUpdates
+      .filter((u) => u.update_type !== 'timeline')
+      .map((u) => ({
+        id: u.id,
+        author: u.actor,
+        role: (u.actor_role as UserRole | 'system') ?? 'staff',
+        type: (u.update_type === 'reopen' ? 'remark' : u.update_type) as ComplaintRemark['type'],
+        text: u.detail || u.label,
+        createdAt: formatTs(u.created_at),
+      }))
+
+    return {
+      id: c.id,
+      title: c.title,
+      description: c.description,
+      category: c.category,
+      location: c.location,
+      building: c.building,
+      status: c.status as Status,
+      priority: c.priority as Priority,
+      department: c.department as DepartmentName,
+      ownerId: c.owner_id ?? '',
+      owner: c.owner_name,
+      studentId: c.student_id ?? '',
+      submittedBy: c.submitted_by,
+      studentRollNo: c.student_roll_no,
+      createdAt: formatTs(c.created_at),
+      createdAtIso: c.created_at,
+      slaHours: Number(c.sla_hours),
+      estimatedResolutionText: c.estimated_resolution_text,
+      hoursElapsed: Number(c.hours_elapsed),
+      isEmergency: Boolean(c.is_emergency),
+      emergencyKeywords: Array.isArray(c.emergency_keywords) ? c.emergency_keywords : [],
+      safetyRisk: Boolean(c.safety_risk),
+      language: c.language as Complaint['language'],
+      voiceUsed: Boolean(c.voice_used),
+      imageDataUrl: c.image_data_url ?? undefined,
+      imageName: c.image_name ?? undefined,
+      acceptedByStaff: Boolean(c.accepted_by_staff),
+      infoRequested: Boolean(c.info_requested),
+      infoRequestPrompt: c.info_request_prompt ?? undefined,
+      escalationTier: Number(c.escalation_tier) as EscalationTier,
+      escalatedTo: c.escalated_to ?? undefined,
+      verificationStatus: c.verification_status as Complaint['verificationStatus'],
+      reopenCount: Number(c.reopen_count),
+      reopenReason: c.reopen_reason ?? undefined,
+      aiSummary: c.ai_summary ?? '',
+      aiReasoning: c.ai_reasoning ?? '',
+      aiConfidence: Number(c.ai_confidence ?? 0.92),
+      similarReportsCount: Number(c.similar_reports_count ?? 1),
+      estimatedImpactStudents: Number(c.estimated_impact_students ?? 12),
+      selfHelp: Array.isArray(c.self_help) ? c.self_help : [],
+      resolvedAt: c.resolved_at ? formatTs(c.resolved_at) : undefined,
+      resolutionHours: c.resolution_hours != null ? Number(c.resolution_hours) : undefined,
+      feedback: feedbackByComplaint.get(c.id),
+      remarks,
+      timeline,
+    }
+  })
+
+  const notifications: CampusNotification[] = (notifsRes.data ?? []).map((n) => ({
+    id: n.id,
+    recipientRole: n.recipient_role as CampusNotification['recipientRole'],
+    recipientId: n.recipient_id ?? undefined,
+    complaintId: n.complaint_id ?? '',
+    title: n.title,
+    message: n.message,
+    kind: n.kind as CampusNotification['kind'],
+    read: Boolean(n.read),
+    createdAt: formatTs(n.created_at),
+  }))
+
+  const escalations: EscalationRecord[] = (escalationsRes.data ?? []).map((e) => ({
+    id: e.id,
+    complaintId: e.complaint_id,
+    tier: Number(e.tier) as 1 | 2 | 3,
+    escalatedTo: e.escalated_to,
+    reason: e.reason,
+    hoursElapsed: Number(e.hours_elapsed),
+    resolved: Boolean(e.resolved),
+    createdAt: formatTs(e.created_at),
+  }))
+
+  const emptyDatabase = departments.length === 0 && users.length === 0 && complaints.length === 0
+
+  return {
+    configured: true,
+    missingEnv: [],
+    schemaReady: true,
+    emptyDatabase,
+    users,
+    departments,
+    staff,
+    categories,
+    complaints,
+    notifications,
+    escalations,
+  }
+}
+
+export async function seedSupabaseDatabase() {
+  const sb = getSupabaseServer()
+  if (!sb) throw new Error('Supabase is not configured in environment variables.')
+
+  // 1. Departments
+  const { error: deptErr } = await sb.from('departments').upsert(
+    seedDepartments.map((d) => ({
+      id: d.id,
+      name: d.name,
+      head_name: d.headName,
+      head_email: d.headEmail,
+      default_sla_hours: d.defaultSlaHours,
+      active: d.active,
+      description: d.description,
+    })),
+    { onConflict: 'id' },
+  )
+  if (deptErr) throw new Error(`Departments seed error: ${deptErr.message}`)
+
+  // 2. Users
+  const { error: userErr } = await sb.from('users').upsert(
+    seedAccounts.map((u) => ({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      password_hash: u.passwordHash,
+      role: u.role,
+      roll_no: u.rollNo ?? null,
+      program: u.program ?? null,
+      department_name: u.department ?? null,
+      title: u.title ?? null,
+      is_principal: Boolean(u.isPrincipal),
+    })),
+    { onConflict: 'id' },
+  )
+  if (userErr) throw new Error(`Users seed error: ${userErr.message}`)
+
+  // 3. Staff
+  const deptIdByName = new Map(seedDepartments.map((d) => [d.name, d.id]))
+  const { error: staffErr } = await sb.from('staff').upsert(
+    seedStaff.map((s) => ({
+      id: s.id,
+      user_id: seedAccounts.some((u) => u.id === s.id) ? s.id : null,
+      name: s.name,
+      email: s.email,
+      department_id: deptIdByName.get(s.department) ?? null,
+      department: s.department,
+      designation: s.designation,
+      active: s.active,
+      resolved_count: s.resolvedCount,
+      avg_resolution_hours: s.avgResolutionHours,
+      rating: s.rating,
+    })),
+    { onConflict: 'id' },
+  )
+  if (staffErr) throw new Error(`Staff seed error: ${staffErr.message}`)
+
+  // 4. Categories
+  const { error: catErr } = await sb.from('complaint_categories').upsert(
+    seedCategories.map((c) => ({
+      id: c.id,
+      name: c.name,
+      default_department: c.defaultDepartment,
+      default_priority: c.defaultPriority,
+      active: c.active,
+    })),
+    { onConflict: 'id' },
+  )
+  if (catErr) throw new Error(`Categories seed error: ${catErr.message}`)
+
+  // 5. Complaints
+  const { error: compErr } = await sb.from('complaints').upsert(
+    seedComplaints.map((c) => ({
+      id: c.id,
+      title: c.title,
+      description: c.description,
+      category: c.category,
+      location: c.location,
+      building: c.building,
+      status: c.status,
+      priority: c.priority,
+      department_id: deptIdByName.get(c.department) ?? null,
+      department: c.department,
+      owner_id: c.ownerId,
+      owner_name: c.owner,
+      student_id: c.studentId,
+      submitted_by: c.submittedBy,
+      student_roll_no: c.studentRollNo,
+      sla_hours: c.slaHours,
+      estimated_resolution_text: c.estimatedResolutionText,
+      hours_elapsed: c.hoursElapsed,
+      is_emergency: c.isEmergency,
+      emergency_keywords: c.emergencyKeywords,
+      safety_risk: c.safetyRisk,
+      language: c.language,
+      voice_used: Boolean(c.voiceUsed),
+      accepted_by_staff: c.acceptedByStaff,
+      info_requested: c.infoRequested,
+      info_request_prompt: c.infoRequestPrompt ?? null,
+      escalation_tier: c.escalationTier,
+      escalated_to: c.escalatedTo ?? null,
+      verification_status: c.verificationStatus,
+      reopen_count: c.reopenCount,
+      reopen_reason: c.reopenReason ?? null,
+      ai_summary: c.aiSummary,
+      ai_reasoning: c.aiReasoning,
+      ai_confidence: c.priority === 'critical' ? 0.94 : 0.91,
+      similar_reports_count: c.priority === 'critical' ? 14 : 6,
+      estimated_impact_students: c.priority === 'critical' ? 26 : 12,
+      self_help: c.selfHelp,
+      resolved_at: c.resolvedAt ? new Date().toISOString() : null,
+      resolution_hours: c.resolutionHours ?? null,
+      created_at: c.createdAtIso,
+    })),
+    { onConflict: 'id' },
+  )
+  if (compErr) throw new Error(`Complaints seed error: ${compErr.message}`)
+
+  // 6. Complaint Updates (Timeline + Remarks)
+  const updateRows = seedComplaints.flatMap((c) => [
+    ...c.timeline.map((t, idx) => ({
+      id: `${c.id}-tl-${idx + 1}`,
+      complaint_id: c.id,
+      stage: t.stage,
+      label: t.label,
+      detail: t.detail ?? null,
+      actor: c.owner,
+      actor_role: 'system',
+      update_type: 'timeline',
+      done: t.done,
+    })),
+    ...c.remarks.map((r) => ({
+      id: `${c.id}-${r.id}`,
+      complaint_id: c.id,
+      stage: c.status,
+      label: r.text,
+      detail: r.text,
+      actor: r.author,
+      actor_role: r.role,
+      update_type: r.type,
+      done: true,
+    })),
+  ])
+  const { error: updErr } = await sb.from('complaint_updates').upsert(updateRows, { onConflict: 'id' })
+  if (updErr) throw new Error(`Complaint updates seed error: ${updErr.message}`)
+
+  // 7. Feedback
+  const fbRows = seedComplaints
+    .filter((c) => c.feedback)
+    .map((c) => ({
+      id: `fb-${c.id}`,
+      complaint_id: c.id,
+      student_id: c.studentId,
+      staff_id: c.ownerId,
+      staff_rating: c.feedback!.staffRating,
+      resolution_satisfaction: c.feedback!.resolutionSatisfaction,
+      service_quality_feedback: c.feedback!.serviceQualityFeedback,
+    }))
+  if (fbRows.length > 0) {
+    const { error: fbErr } = await sb.from('feedback').upsert(fbRows, { onConflict: 'id' })
+    if (fbErr) throw new Error(`Feedback seed error: ${fbErr.message}`)
+  }
+
+  // 8. Escalations
+  const escRows = seedComplaints
+    .filter((c) => c.escalationTier > 0)
+    .map((c) => ({
+      id: `esc-${c.id}-t${c.escalationTier}`,
+      complaint_id: c.id,
+      tier: c.escalationTier,
+      escalated_to: c.escalatedTo ?? 'Department Head',
+      reason: c.aiReasoning,
+      hours_elapsed: c.hoursElapsed,
+      resolved: c.status === 'resolved',
+    }))
+  if (escRows.length > 0) {
+    const { error: escErr } = await sb.from('escalations').upsert(escRows, { onConflict: 'id' })
+    if (escErr) throw new Error(`Escalations seed error: ${escErr.message}`)
+  }
+
+  // 9. Notifications
+  const { error: notifErr } = await sb.from('notifications').upsert(
+    seedNotifications.map((n) => ({
+      id: n.id,
+      recipient_role: n.recipientRole,
+      recipient_id: n.recipientId ?? null,
+      complaint_id: n.complaintId,
+      title: n.title,
+      message: n.message,
+      kind: n.kind,
+      read: n.read,
+    })),
+    { onConflict: 'id' },
+  )
+  if (notifErr) throw new Error(`Notifications seed error: ${notifErr.message}`)
+}
+
+export async function authenticateSupabaseUser(identifier: string, password: string, expectedRole?: UserRole) {
+  const sb = getSupabaseServer()
+  if (!sb) throw new Error('Supabase is not configured.')
+
+  const trimmed = identifier.trim()
+  const lower = trimmed.toLowerCase()
+  const upper = trimmed.toUpperCase()
+
+  let { data, error } = await sb.from('users').select('*').eq('email', lower).maybeSingle()
+  if (error) throw new Error(error.message)
+
+  if (!data) {
+    const byRoll = await sb.from('users').select('*').eq('roll_no', upper).maybeSingle()
+    if (byRoll.error) throw new Error(byRoll.error.message)
+    data = byRoll.data
+  }
+
+  if (!data) {
+    const byId = await sb.from('users').select('*').eq('id', lower).maybeSingle()
+    if (byId.error) throw new Error(byId.error.message)
+    data = byId.data
+  }
+
+  if (!data) return { ok: false as const, error: 'Invalid ID/Email or password.' }
+
+  // Match either Web Crypto SHA-256 or deterministic fallback hash
+  const fallbackDigest = fallbackHash(`campusresolve_salt_2026:${password}`)
+  const encoder = new TextEncoder()
+  const digestBuf = await crypto.subtle.digest('SHA-256', encoder.encode(`campusresolve_salt_2026:${password}`))
+  const shaDigest = Array.from(new Uint8Array(digestBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+
+  if (data.password_hash !== fallbackDigest && data.password_hash !== shaDigest) {
+    return { ok: false as const, error: 'Invalid ID/Email or password.' }
+  }
+  if (expectedRole && data.role !== expectedRole) {
+    return { ok: false as const, error: `Access denied: this ID belongs to the ${String(data.role).toUpperCase()} portal.` }
+  }
+
+  return {
+    ok: true as const,
+    user: {
+      id: data.id,
+      name: data.name,
+      email: data.email,
+      role: data.role as UserRole,
+      rollNo: data.roll_no ?? undefined,
+      program: data.program ?? undefined,
+      department: (data.department_name as DepartmentName) ?? undefined,
+      title: data.title ?? undefined,
+      isPrincipal: Boolean(data.is_principal),
+    },
+  }
+}
+
+export async function registerSupabaseStudent(input: {
+  name: string
+  email: string
+  rollNo: string
+  program: string
+  password: string
+}) {
+  const sb = getSupabaseServer()
+  if (!sb) throw new Error('Supabase is not configured.')
+
+  const normalized = input.email.trim().toLowerCase()
+  const { data: existing } = await sb.from('users').select('id').eq('email', normalized).maybeSingle()
+  if (existing) {
+    return { ok: false as const, error: 'An account with this email already exists.' }
+  }
+
+  const encoder = new TextEncoder()
+  const digestBuf = await crypto.subtle.digest('SHA-256', encoder.encode(`campusresolve_salt_2026:${input.password}`))
+  const shaDigest = Array.from(new Uint8Array(digestBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+
+  const newUser = {
+    id: `stu-${Date.now()}`,
+    name: input.name.trim(),
+    email: normalized,
+    password_hash: shaDigest,
+    role: 'student' as const,
+    roll_no: input.rollNo.trim().toUpperCase(),
+    program: input.program.trim(),
+    is_principal: false,
+  }
+
+  const { error } = await sb.from('users').insert(newUser)
+  if (error) return { ok: false as const, error: error.message }
+
+  return {
+    ok: true as const,
+    user: {
+      id: newUser.id,
+      name: newUser.name,
+      email: newUser.email,
+      role: 'student' as const,
+      rollNo: newUser.roll_no,
+      program: newUser.program,
+    },
+  }
+}
+
+export async function createComplaintInSupabase(payload: {
+  title: string
+  description: string
+  location: string
+  building: string
+  isEmergency: boolean
+  voiceUsed?: boolean
+  imageDataUrl?: string
+  imageName?: string
+  studentId: string
+  studentName: string
+  studentRollNo: string
+  analysis: TriageAnalysis & { similarReportsCount?: number; estimatedImpactStudents?: number }
+}) {
+  const sb = getSupabaseServer()
+  if (!sb) throw new Error('Supabase is not configured.')
+
+  const { data: staffRows } = await sb
+    .from('staff')
+    .select('id, name')
+    .eq('department', payload.analysis.department)
+    .eq('active', true)
+    .limit(1)
+
+  const { data: deptRow } = await sb
+    .from('departments')
+    .select('id')
+    .eq('name', payload.analysis.department)
+    .maybeSingle()
+
+  const fallbackOwner = departmentDirectory[payload.analysis.department]
+  const ownerId = staffRows?.[0]?.id ?? fallbackOwner.ownerId
+  const ownerName = staffRows?.[0]?.name ?? payload.analysis.owner ?? fallbackOwner.owner
+
+  const ticketId = `CR-${Math.floor(2510 + (Date.now() % 7400))}`
+  const isEmergency = payload.isEmergency || payload.analysis.isEmergency
+
+  const { error: compErr } = await sb.from('complaints').insert({
+    id: ticketId,
+    title: payload.title,
+    description: payload.description || payload.title,
+    category: payload.analysis.category,
+    location: payload.location,
+    building: payload.building,
+    status: 'assigned',
+    priority: payload.analysis.priority,
+    department_id: deptRow?.id ?? null,
+    department: payload.analysis.department,
+    owner_id: ownerId,
+    owner_name: ownerName,
+    student_id: payload.studentId,
+    submitted_by: payload.studentName,
+    student_roll_no: payload.studentRollNo,
+    sla_hours: payload.analysis.slaHours,
+    estimated_resolution_text: payload.analysis.estimatedResolutionText,
+    hours_elapsed: 0,
+    is_emergency: isEmergency,
+    emergency_keywords: payload.analysis.emergencyKeywords,
+    safety_risk: payload.analysis.safetyRisk,
+    language: payload.analysis.detectedLanguage,
+    voice_used: Boolean(payload.voiceUsed),
+    image_data_url: payload.imageDataUrl ?? null,
+    image_name: payload.imageName ?? null,
+    accepted_by_staff: false,
+    info_requested: false,
+    escalation_tier: 0,
+    verification_status: 'pending',
+    reopen_count: 0,
+    ai_summary: payload.analysis.summary,
+    ai_reasoning: payload.analysis.reasoning,
+    ai_confidence: payload.analysis.confidence ?? 0.92,
+    similar_reports_count: payload.analysis.similarReportsCount ?? (isEmergency ? 12 : 4),
+    estimated_impact_students: payload.analysis.estimatedImpactStudents ?? (isEmergency ? 26 : 8),
+    self_help: payload.analysis.selfHelp,
+  })
+  if (compErr) throw new Error(compErr.message)
+
+  const timelineRows = [
+    {
+      id: `${ticketId}-tl-1`,
+      complaint_id: ticketId,
+      stage: 'submitted',
+      label: payload.voiceUsed ? 'Submitted (Voice + Text)' : 'Submitted',
+      detail: `Reported by ${payload.studentName}${isEmergency ? ' · Emergency Flag' : ''}`,
+      actor: payload.studentName,
+      actor_role: 'student',
+      update_type: 'timeline',
+      done: true,
+    },
+    {
+      id: `${ticketId}-tl-2`,
+      complaint_id: ticketId,
+      stage: 'under_review',
+      label: 'Under Review (Gemini AI)',
+      detail: payload.analysis.reasoning,
+      actor: 'CampusResolve AI',
+      actor_role: 'system',
+      update_type: 'timeline',
+      done: true,
+    },
+    {
+      id: `${ticketId}-tl-3`,
+      complaint_id: ticketId,
+      stage: 'assigned',
+      label: `Assigned to ${ownerName}`,
+      detail: `${payload.analysis.department} · SLA ${payload.analysis.slaHours}h`,
+      actor: ownerName,
+      actor_role: 'staff',
+      update_type: 'timeline',
+      done: true,
+    },
+    {
+      id: `${ticketId}-tl-4`,
+      complaint_id: ticketId,
+      stage: 'in_progress',
+      label: 'In Progress',
+      detail: 'Awaiting staff dispatch',
+      actor: ownerName,
+      actor_role: 'staff',
+      update_type: 'timeline',
+      done: false,
+    },
+    {
+      id: `${ticketId}-tl-5`,
+      complaint_id: ticketId,
+      stage: 'resolved',
+      label: 'Resolved',
+      detail: `Estimated ${payload.analysis.estimatedResolutionText}`,
+      actor: ownerName,
+      actor_role: 'staff',
+      update_type: 'timeline',
+      done: false,
+    },
+  ]
+
+  await sb.from('complaint_updates').insert(timelineRows)
+
+  const notifs = [
+    {
+      id: `n-${Date.now()}-1`,
+      recipient_role: 'student',
+      recipient_id: payload.studentId,
+      complaint_id: ticketId,
+      title: `Routed to ${payload.analysis.department} · ${ticketId}`,
+      message: `Assigned to ${ownerName}. Estimated resolution: ${payload.analysis.estimatedResolutionText}.`,
+      kind: 'assignment',
+      read: false,
+    },
+    {
+      id: `n-${Date.now()}-2`,
+      recipient_role: 'staff',
+      recipient_id: null,
+      complaint_id: ticketId,
+      title: `${isEmergency ? 'EMERGENCY ' : ''}${payload.analysis.priority.toUpperCase()} Ticket · ${ticketId}`,
+      message: `${payload.title} (${payload.location}) routed to ${payload.analysis.department}.`,
+      kind: isEmergency ? 'emergency' : 'assignment',
+      read: false,
+    },
+  ]
+
+  if (isEmergency || payload.analysis.priority === 'critical') {
+    notifs.push({
+      id: `n-${Date.now()}-3`,
+      recipient_role: 'admin',
+      recipient_id: null,
+      complaint_id: ticketId,
+      title: `Emergency Alert · ${ticketId}`,
+      message: `${payload.title} at ${payload.location} flagged CRITICAL.`,
+      kind: 'emergency',
+      read: false,
+    })
+  }
+
+  await sb.from('notifications').insert(notifs)
+  return ticketId
+}
+
+export async function runCampusActionInSupabase(action: string, payload: Record<string, unknown>) {
+  const sb = getSupabaseServer()
+  if (!sb) throw new Error('Supabase is not configured.')
+
+  const now = new Date().toISOString()
+
+  switch (action) {
+    case 'accept_complaint': {
+      const id = String(payload.complaintId)
+      const staffName = String(payload.staffName || 'Department Staff')
+      const { data: comp } = await sb.from('complaints').select('*').eq('id', id).single()
+      if (!comp) throw new Error('Complaint not found')
+      const nextStatus = comp.status === 'submitted' || comp.status === 'under_review' ? 'assigned' : comp.status
+      await sb.from('complaints').update({ accepted_by_staff: true, status: nextStatus, owner_name: staffName }).eq('id', id)
+      await sb
+        .from('complaint_updates')
+        .update({ done: true, label: `Assigned & Accepted by ${staffName}`, created_at: now })
+        .eq('complaint_id', id)
+        .eq('stage', 'assigned')
+        .eq('update_type', 'timeline')
+      await sb.from('complaint_updates').insert({
+        id: `upd-${Date.now()}`,
+        complaint_id: id,
+        stage: nextStatus,
+        label: 'Ticket accepted',
+        detail: 'Ticket accepted and scheduled for on-site inspection.',
+        actor: staffName,
+        actor_role: 'staff',
+        update_type: 'remark',
+        done: true,
+      })
+      await sb.from('notifications').insert({
+        id: `n-${Date.now()}`,
+        recipient_role: 'student',
+        recipient_id: comp.student_id,
+        complaint_id: id,
+        title: `Ticket Accepted · ${id}`,
+        message: `${staffName} (${comp.department}) accepted your complaint and scheduled work.`,
+        kind: 'assignment',
+        read: false,
+      })
+      return { ok: true }
+    }
+
+    case 'update_status': {
+      const id = String(payload.complaintId)
+      const nextStatus = String(payload.nextStatus) as Status
+      const staffName = String(payload.staffName || 'Department Staff')
+      const note = typeof payload.note === 'string' ? payload.note.trim() : ''
+      const { data: comp } = await sb.from('complaints').select('*').eq('id', id).single()
+      if (!comp) throw new Error('Complaint not found')
+
+      const stageOrder: Status[] = ['submitted', 'under_review', 'assigned', 'in_progress', 'resolved']
+      const nextIndex = stageOrder.indexOf(nextStatus)
+
+      await sb
+        .from('complaints')
+        .update({
+          status: nextStatus,
+          accepted_by_staff: nextIndex >= 2 ? true : comp.accepted_by_staff,
+          verification_status: nextStatus === 'resolved' ? 'pending' : comp.verification_status,
+          resolved_at: nextStatus === 'resolved' ? now : comp.resolved_at,
+          resolution_hours: nextStatus === 'resolved' ? Math.max(1, Math.round(Number(comp.hours_elapsed) || 2)) : comp.resolution_hours,
+          escalation_tier: nextStatus === 'resolved' ? 0 : comp.escalation_tier,
+        })
+        .eq('id', id)
+
+      for (let i = 0; i < stageOrder.length; i++) {
+        const st = stageOrder[i]
+        if (i <= nextIndex) {
+          await sb
+            .from('complaint_updates')
+            .update({
+              done: true,
+              created_at: now,
+              ...(i === nextIndex
+                ? {
+                    label:
+                      nextStatus === 'resolved'
+                        ? 'Resolved · Awaiting Student Confirmation'
+                        : nextStatus === 'in_progress'
+                          ? 'In Progress'
+                          : 'Assigned',
+                    ...(note ? { detail: note } : {}),
+                  }
+                : {}),
+            })
+            .eq('complaint_id', id)
+            .eq('stage', st)
+            .eq('update_type', 'timeline')
+        }
+      }
+
+      if (note) {
+        await sb.from('complaint_updates').insert({
+          id: `upd-${Date.now()}`,
+          complaint_id: id,
+          stage: nextStatus,
+          label: note,
+          detail: note,
+          actor: staffName,
+          actor_role: 'staff',
+          update_type: nextStatus === 'resolved' ? 'resolution' : 'remark',
+          done: true,
+        })
+      }
+
+      await sb.from('notifications').insert({
+        id: `n-${Date.now()}`,
+        recipient_role: 'student',
+        recipient_id: comp.student_id,
+        complaint_id: id,
+        title:
+          nextStatus === 'resolved'
+            ? `Confirm Resolution · ${id}`
+            : `Status Updated to ${nextStatus.replace('_', ' ').toUpperCase()} · ${id}`,
+        message:
+          nextStatus === 'resolved'
+            ? `${staffName} marked "${comp.title}" resolved. Confirm solved or reopen if unresolved.`
+            : `${staffName} moved "${comp.title}" to ${nextStatus.replace('_', ' ')}.`,
+        kind: nextStatus === 'resolved' ? 'resolution' : 'progress',
+        read: false,
+      })
+      return { ok: true }
+    }
+
+    case 'add_remark': {
+      const id = String(payload.complaintId)
+      const author = String(payload.author)
+      const role = String(payload.role) as UserRole
+      const text = String(payload.text).trim()
+      const { data: comp } = await sb.from('complaints').select('student_id, status').eq('id', id).single()
+      if (!comp || !text) return { ok: true }
+      await sb.from('complaint_updates').insert({
+        id: `upd-${Date.now()}`,
+        complaint_id: id,
+        stage: comp.status,
+        label: text,
+        detail: text,
+        actor: author,
+        actor_role: role,
+        update_type: 'remark',
+        done: true,
+      })
+      await sb.from('notifications').insert({
+        id: `n-${Date.now()}`,
+        recipient_role: role === 'student' ? 'staff' : 'student',
+        recipient_id: role === 'student' ? null : comp.student_id,
+        complaint_id: id,
+        title: `New Remark on ${id}`,
+        message: `${author}: "${text}"`,
+        kind: 'progress',
+        read: false,
+      })
+      return { ok: true }
+    }
+
+    case 'request_info': {
+      const id = String(payload.complaintId)
+      const staffName = String(payload.staffName)
+      const question = String(payload.question).trim()
+      const { data: comp } = await sb.from('complaints').select('student_id, status').eq('id', id).single()
+      if (!comp || !question) return { ok: true }
+      await sb.from('complaints').update({ info_requested: true, info_request_prompt: question }).eq('id', id)
+      await sb.from('complaint_updates').insert({
+        id: `upd-${Date.now()}`,
+        complaint_id: id,
+        stage: comp.status,
+        label: `Requested additional info: ${question}`,
+        detail: `Requested additional info: ${question}`,
+        actor: staffName,
+        actor_role: 'staff',
+        update_type: 'info_request',
+        done: true,
+      })
+      await sb.from('notifications').insert({
+        id: `n-${Date.now()}`,
+        recipient_role: 'student',
+        recipient_id: comp.student_id,
+        complaint_id: id,
+        title: `Action Needed: Info Requested · ${id}`,
+        message: `${staffName} asked: "${question}"`,
+        kind: 'info_request',
+        read: false,
+      })
+      return { ok: true }
+    }
+
+    case 'reply_info': {
+      const id = String(payload.complaintId)
+      const studentName = String(payload.studentName)
+      const replyText = String(payload.replyText).trim()
+      const { data: comp } = await sb.from('complaints').select('status').eq('id', id).single()
+      if (!comp || !replyText) return { ok: true }
+      await sb.from('complaints').update({ info_requested: false, info_request_prompt: null }).eq('id', id)
+      await sb.from('complaint_updates').insert({
+        id: `upd-${Date.now()}`,
+        complaint_id: id,
+        stage: comp.status,
+        label: replyText,
+        detail: replyText,
+        actor: studentName,
+        actor_role: 'student',
+        update_type: 'student_reply',
+        done: true,
+      })
+      await sb.from('notifications').insert({
+        id: `n-${Date.now()}`,
+        recipient_role: 'staff',
+        recipient_id: null,
+        complaint_id: id,
+        title: `Student Replied · ${id}`,
+        message: `${studentName}: "${replyText}"`,
+        kind: 'progress',
+        read: false,
+      })
+      return { ok: true }
+    }
+
+    case 'confirm_resolved': {
+      const id = String(payload.complaintId)
+      const { data: comp } = await sb.from('complaints').select('submitted_by, title').eq('id', id).single()
+      if (!comp) throw new Error('Complaint not found')
+      await sb.from('complaints').update({ status: 'resolved', verification_status: 'confirmed' }).eq('id', id)
+      await sb
+        .from('complaint_updates')
+        .update({ done: true, label: 'Resolved & Verified by Student', created_at: now })
+        .eq('complaint_id', id)
+        .eq('stage', 'resolved')
+        .eq('update_type', 'timeline')
+      await sb.from('notifications').insert({
+        id: `n-${Date.now()}`,
+        recipient_role: 'staff',
+        recipient_id: null,
+        complaint_id: id,
+        title: `Ticket Closed & Verified · ${id}`,
+        message: `${comp.submitted_by} confirmed "${comp.title}" is resolved.`,
+        kind: 'resolution',
+        read: false,
+      })
+      return { ok: true }
+    }
+
+    case 'reopen_complaint': {
+      const id = String(payload.complaintId)
+      const reason = String(payload.reason || 'Issue persists after inspection.').trim()
+      const { data: comp } = await sb.from('complaints').select('*').eq('id', id).single()
+      if (!comp) throw new Error('Complaint not found')
+      await sb
+        .from('complaints')
+        .update({
+          status: 'assigned',
+          verification_status: 'reopened',
+          reopen_count: Number(comp.reopen_count) + 1,
+          reopen_reason: reason,
+        })
+        .eq('id', id)
+      await sb
+        .from('complaint_updates')
+        .update({ done: false })
+        .eq('complaint_id', id)
+        .in('stage', ['in_progress', 'resolved'])
+        .eq('update_type', 'timeline')
+      await sb.from('complaint_updates').insert({
+        id: `upd-${Date.now()}`,
+        complaint_id: id,
+        stage: 'assigned',
+        label: `Reopened by student: ${reason}`,
+        detail: `Reopened by student: ${reason}`,
+        actor: comp.submitted_by,
+        actor_role: 'student',
+        update_type: 'reopen',
+        done: true,
+      })
+      await sb.from('notifications').insert([
+        {
+          id: `n-${Date.now()}-1`,
+          recipient_role: 'staff',
+          recipient_id: null,
+          complaint_id: id,
+          title: `Complaint Reopened · ${id}`,
+          message: `${comp.submitted_by} reopened "${comp.title}": ${reason}`,
+          kind: 'reopen',
+          read: false,
+        },
+        {
+          id: `n-${Date.now()}-2`,
+          recipient_role: 'admin',
+          recipient_id: null,
+          complaint_id: id,
+          title: `Reopened Ticket Alert · ${id}`,
+          message: `${id} (${comp.department}) reopened: ${reason}`,
+          kind: 'reopen',
+          read: false,
+        },
+      ])
+      return { ok: true }
+    }
+
+    case 'submit_feedback': {
+      const id = String(payload.complaintId)
+      const staffRating = Number(payload.staffRating)
+      const resolutionSatisfaction = String(payload.resolutionSatisfaction)
+      const serviceQualityFeedback = String(payload.serviceQualityFeedback || 'Satisfactory resolution.')
+      const { data: comp } = await sb.from('complaints').select('*').eq('id', id).single()
+      if (!comp) throw new Error('Complaint not found')
+
+      await sb.from('feedback').upsert(
+        {
+          id: `fb-${id}`,
+          complaint_id: id,
+          student_id: comp.student_id,
+          staff_id: comp.owner_id,
+          staff_rating: staffRating,
+          resolution_satisfaction: resolutionSatisfaction,
+          service_quality_feedback: serviceQualityFeedback,
+        },
+        { onConflict: 'complaint_id' },
+      )
+      await sb.from('complaints').update({ verification_status: 'confirmed' }).eq('id', id)
+      await sb.from('notifications').insert({
+        id: `n-${Date.now()}`,
+        recipient_role: 'staff',
+        recipient_id: null,
+        complaint_id: id,
+        title: `Feedback Received (${staffRating}★) · ${id}`,
+        message: `${comp.submitted_by} rated ${comp.owner_name} ${staffRating}/5 (${resolutionSatisfaction}).`,
+        kind: 'feedback',
+        read: false,
+      })
+      return { ok: true }
+    }
+
+    case 'reassign_complaint': {
+      const id = String(payload.complaintId)
+      const department = String(payload.department) as DepartmentName
+      const ownerId = String(payload.ownerId)
+      const ownerName = String(payload.ownerName)
+      const { data: comp } = await sb.from('complaints').select('status').eq('id', id).single()
+      if (!comp) throw new Error('Complaint not found')
+      const { data: deptRow } = await sb.from('departments').select('id').eq('name', department).maybeSingle()
+      const nextStatus = comp.status === 'submitted' || comp.status === 'under_review' ? 'assigned' : comp.status
+
+      await sb
+        .from('complaints')
+        .update({
+          department,
+          department_id: deptRow?.id ?? null,
+          owner_id: ownerId,
+          owner_name: ownerName,
+          status: nextStatus,
+        })
+        .eq('id', id)
+      await sb.from('complaint_updates').insert({
+        id: `upd-${Date.now()}`,
+        complaint_id: id,
+        stage: nextStatus,
+        label: `Reassigned to ${department} (${ownerName})`,
+        detail: `Admin reassigned ticket to ${department} (${ownerName}).`,
+        actor: 'Admin / Principal Office',
+        actor_role: 'admin',
+        update_type: 'remark',
+        done: true,
+      })
+      await sb.from('notifications').insert({
+        id: `n-${Date.now()}`,
+        recipient_role: 'staff',
+        recipient_id: null,
+        complaint_id: id,
+        title: `Reassigned Ticket · ${id}`,
+        message: `Admin reassigned ${id} to ${department} (${ownerName}).`,
+        kind: 'assignment',
+        read: false,
+      })
+      return { ok: true }
+    }
+
+    case 'escalate_complaint': {
+      const id = String(payload.complaintId)
+      const targetTier = Number(payload.targetTier) as 1 | 2 | 3
+      const reason = String(payload.reason || 'SLA escalation triggered')
+      const targetMap: Record<1 | 2 | 3, { roleLabel: string; minHours: number }> = {
+        1: { roleLabel: 'Department Head', minHours: 25 },
+        2: { roleLabel: 'Administrative Officer (Dr. Kavita Rao)', minHours: 49 },
+        3: { roleLabel: 'Principal (Prof. S. K. Sharma)', minHours: 73 },
+      }
+      const meta = targetMap[targetTier]
+      const { data: comp } = await sb.from('complaints').select('*').eq('id', id).single()
+      if (!comp) throw new Error('Complaint not found')
+      const hoursElapsed = Math.max(Number(comp.hours_elapsed), meta.minHours)
+
+      await sb
+        .from('complaints')
+        .update({ escalation_tier: targetTier, escalated_to: meta.roleLabel, hours_elapsed: hoursElapsed })
+        .eq('id', id)
+      await sb.from('escalations').insert({
+        id: `esc-${id}-${Date.now()}`,
+        complaint_id: id,
+        tier: targetTier,
+        escalated_to: meta.roleLabel,
+        reason,
+        hours_elapsed: hoursElapsed,
+        resolved: false,
+      })
+      await sb.from('complaint_updates').insert({
+        id: `upd-${Date.now()}`,
+        complaint_id: id,
+        stage: comp.status,
+        label: `${targetTier * 24}h Escalation → ${meta.roleLabel}`,
+        detail: `${targetTier * 24}h Escalation → ${meta.roleLabel}. ${reason}`,
+        actor: 'Accountability Escalation Engine',
+        actor_role: 'system',
+        update_type: 'escalation',
+        done: true,
+      })
+      await sb.from('notifications').insert({
+        id: `n-${Date.now()}`,
+        recipient_role: 'admin',
+        recipient_id: null,
+        complaint_id: id,
+        title: `Escalated to ${meta.roleLabel} · ${id}`,
+        message: `"${comp.title}" (${comp.department}) escalated under ${targetTier * 24}h SLA policy.`,
+        kind: 'escalation',
+        read: false,
+      })
+      return { ok: true }
+    }
+
+    case 'run_escalation_sweep': {
+      const { data: openList } = await sb.from('complaints').select('*').neq('status', 'resolved')
+      let escalatedCount = 0
+      for (const comp of openList ?? []) {
+        const bumped = Number(comp.hours_elapsed) + 24
+        const computed = computeEscalationTier(bumped, comp.status as Status)
+        if (computed.tier > Number(comp.escalation_tier)) {
+          escalatedCount += 1
+          await sb
+            .from('complaints')
+            .update({ hours_elapsed: bumped, escalation_tier: computed.tier, escalated_to: computed.escalatedTo ?? null })
+            .eq('id', comp.id)
+          await sb.from('escalations').insert({
+            id: `esc-${comp.id}-${Date.now()}`,
+            complaint_id: comp.id,
+            tier: computed.tier,
+            escalated_to: computed.escalatedTo ?? 'Department Head',
+            reason: `Auto SLA sweep: ${bumped}h elapsed`,
+            hours_elapsed: bumped,
+            resolved: false,
+          })
+          await sb.from('complaint_updates').insert({
+            id: `upd-${Date.now()}-${comp.id}`,
+            complaint_id: comp.id,
+            stage: comp.status,
+            label: `Auto-Escalation (${computed.tier * 24}h)`,
+            detail: `SLA sweep: ${bumped}h elapsed → Escalated to ${computed.escalatedTo}.`,
+            actor: 'Accountability Escalation Engine',
+            actor_role: 'system',
+            update_type: 'escalation',
+            done: true,
+          })
+        } else {
+          await sb.from('complaints').update({ hours_elapsed: bumped }).eq('id', comp.id)
+        }
+      }
+      return { ok: true, escalatedCount }
+    }
+
+    case 'mark_notification_read': {
+      await sb.from('notifications').update({ read: true }).eq('id', String(payload.id))
+      return { ok: true }
+    }
+
+    case 'mark_all_notifications_read': {
+      const role = String(payload.role)
+      await sb.from('notifications').update({ read: true }).in('recipient_role', [role, 'all'])
+      return { ok: true }
+    }
+
+    case 'add_department': {
+      await sb.from('departments').insert({
+        id: `dept-${Date.now()}`,
+        name: String(payload.name),
+        head_name: String(payload.headName),
+        head_email: String(payload.headEmail),
+        default_sla_hours: Number(payload.defaultSlaHours || 24),
+        active: true,
+        description: String(payload.description || 'Campus operations department'),
+      })
+      return { ok: true }
+    }
+
+    case 'toggle_department': {
+      const { data } = await sb.from('departments').select('active').eq('id', String(payload.id)).single()
+      if (data) await sb.from('departments').update({ active: !data.active }).eq('id', String(payload.id))
+      return { ok: true }
+    }
+
+    case 'add_staff': {
+      const dept = String(payload.department)
+      const { data: deptRow } = await sb.from('departments').select('id').eq('name', dept).maybeSingle()
+      await sb.from('staff').insert({
+        id: `staff-${Date.now()}`,
+        name: String(payload.name),
+        email: String(payload.email),
+        department_id: deptRow?.id ?? null,
+        department: dept,
+        designation: String(payload.designation || 'Field Specialist'),
+        active: true,
+        resolved_count: 0,
+        avg_resolution_hours: 12,
+        rating: 5.0,
+      })
+      return { ok: true }
+    }
+
+    case 'toggle_staff': {
+      const { data } = await sb.from('staff').select('active').eq('id', String(payload.id)).single()
+      if (data) await sb.from('staff').update({ active: !data.active }).eq('id', String(payload.id))
+      return { ok: true }
+    }
+
+    case 'add_category': {
+      await sb.from('complaint_categories').insert({
+        id: `cat-${Date.now()}`,
+        name: String(payload.name),
+        default_department: String(payload.defaultDepartment),
+        default_priority: String(payload.defaultPriority),
+        active: true,
+      })
+      return { ok: true }
+    }
+
+    case 'toggle_category': {
+      const { data } = await sb.from('complaint_categories').select('active').eq('id', String(payload.id)).single()
+      if (data) await sb.from('complaint_categories').update({ active: !data.active }).eq('id', String(payload.id))
+      return { ok: true }
+    }
+
+    default:
+      throw new Error(`Unknown campus action: ${action}`)
+  }
+}
+
+// Keep unused import check happy if needed
+void formatNowLabel
+
+export async function getSimilarComplaintContextFromSupabase(query: {
+  department?: string
+  building?: string
+  keywords?: string[]
+}): Promise<{ count: number; summary: string }> {
+  const sb = getSupabaseServer()
+  if (!sb) {
+    return {
+      count: 0,
+      summary: 'No live historical comparison available yet.',
+    }
+  }
+
+  try {
+    const { data, error } = await sb
+      .from('complaints')
+      .select('id, title, category, department, building, status')
+      .order('created_at', { ascending: false })
+      .limit(40)
+
+    if (error || !data) {
+      return { count: 0, summary: 'No prior similar campus reports found.' }
+    }
+
+    const deptMatches = query.department ? data.filter((r) => r.department === query.department) : data
+    const bldgMatches = query.building
+      ? data.filter((r) => r.building?.toLowerCase().includes(query.building!.toLowerCase()))
+      : []
+
+    const count = Math.max(deptMatches.length, bldgMatches.length)
+    if (count === 0) {
+      return { count: 0, summary: 'First reported issue of this pattern in active campus records.' }
+    }
+
+    const sampleTitle = (bldgMatches[0] ?? deptMatches[0])?.title
+    return {
+      count,
+      summary: `${deptMatches.length} prior ${query.department ?? 'campus'} issue(s) recorded (${bldgMatches.length} in ${query.building || 'campus blocks'}). Recent pattern: "${sampleTitle}".`,
+    }
+  } catch {
+    return { count: 0, summary: 'Historical complaint lookup unavailable.' }
+  }
+}
+
+export interface VoiceSessionInput {
+  sessionId: string
+  complaintId?: string | null
+  studentId?: string | null
+  voiceTranscript: string
+  conversationHistory: { speaker: string; text: string }[]
+  aiAnalysis: Record<string, unknown>
+  generatedTicket: Record<string, unknown>
+  userConfirmationStatus: 'pending_review' | 'confirmed' | 'cancelled'
+  engine: string
+}
+
+export async function saveVoiceSessionInSupabase(input: VoiceSessionInput): Promise<{
+  ok: boolean
+  storedTable: 'voice_sessions' | 'complaint_updates_fallback'
+  migrationNeeded?: boolean
+  error?: string
+}> {
+  const sb = getSupabaseServer()
+  if (!sb) {
+    return { ok: false, storedTable: 'complaint_updates_fallback', error: 'Supabase not configured.' }
+  }
+
+  const { error } = await sb.from('voice_sessions').upsert({
+    id: input.sessionId,
+    complaint_id: input.complaintId ?? null,
+    student_id: input.studentId ?? null,
+    voice_transcript: input.voiceTranscript,
+    conversation_history: input.conversationHistory,
+    ai_analysis: input.aiAnalysis,
+    generated_ticket: input.generatedTicket,
+    user_confirmation_status: input.userConfirmationStatus,
+    engine: input.engine,
+  })
+
+  if (!error) {
+    return { ok: true, storedTable: 'voice_sessions', migrationNeeded: false }
+  }
+
+  // Graceful fallback if SQL Editor hasn't created voice_sessions yet: log structured metadata on complaint_updates when complaintId exists
+  const isMissingTable =
+    error.code === 'PGRST205' ||
+    error.code === '42P01' ||
+    error.message.toLowerCase().includes('voice_sessions')
+
+  if (isMissingTable && input.complaintId) {
+    await sb.from('complaint_updates').insert({
+      id: `vupd-${Date.now()}`,
+      complaint_id: input.complaintId,
+      stage: 'submitted',
+      label: `Voice Session (${input.userConfirmationStatus})`,
+      detail: `Transcript: ${input.voiceTranscript.slice(0, 280)} | Engine: ${input.engine} | Turns: ${input.conversationHistory.length}`,
+      actor: 'Resolvex Voice Operator',
+      actor_role: 'system',
+      update_type: 'remark',
+      done: true,
+    })
+    return {
+      ok: true,
+      storedTable: 'complaint_updates_fallback',
+      migrationNeeded: true,
+    }
+  }
+
+  return {
+    ok: false,
+    storedTable: 'complaint_updates_fallback',
+    migrationNeeded: isMissingTable,
+    error: error.message,
+  }
+}
