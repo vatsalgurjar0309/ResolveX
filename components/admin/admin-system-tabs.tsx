@@ -368,11 +368,13 @@ export function SystemMonitoringView() {
                   </td>
                   <td className="px-4 py-3 text-xs font-semibold">{s.department}</td>
                   <td className="px-4 py-3 text-xs tabular-nums">{s.resolvedCount}</td>
-                  <td className="px-4 py-3 text-xs tabular-nums">{s.avgResolutionHours}h</td>
+                  <td className="px-4 py-3 text-xs tabular-nums">
+                    {s.resolvedCount > 0 ? `${s.avgResolutionHours}h` : '—'}
+                  </td>
                   <td className="px-4 py-3 text-xs font-semibold text-copper">
                     <span className="inline-flex items-center gap-1">
                       <Star className="size-3 fill-copper text-copper" aria-hidden />
-                      {s.rating.toFixed(1)}
+                      {s.rating > 0 ? s.rating.toFixed(1) : '—'}
                     </span>
                   </td>
                   <td className="px-4 py-3 text-right">

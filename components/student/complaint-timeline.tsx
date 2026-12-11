@@ -96,15 +96,20 @@ export function ComplaintTimeline({ complaint }: { complaint: Complaint }) {
       <p className="text-sm leading-relaxed text-muted-foreground sm:text-base">{complaint.description}</p>
 
       {complaint.imageDataUrl && (
-        <div className="overflow-hidden rounded-2xl bg-surface/45">
+        <div className="overflow-hidden rounded-2xl border border-border/60 bg-surface/45">
           <img
             src={complaint.imageDataUrl}
             alt={complaint.imageName ?? 'Attached complaint evidence'}
             className="max-h-64 w-full object-cover"
           />
-          <p className="px-5 py-2.5 text-xs text-muted-foreground">
-            Photo evidence · {complaint.imageName ?? 'Uploaded image'}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-xs">
+            <span className="font-semibold text-foreground">
+              Image Received · {complaint.imageName ?? 'Uploaded image'}
+            </span>
+            <span className="rounded-full bg-accent-soft px-2.5 py-0.5 text-[11px] font-semibold text-copper">
+              Intake Assessment Logged ({complaint.department})
+            </span>
+          </div>
         </div>
       )}
 

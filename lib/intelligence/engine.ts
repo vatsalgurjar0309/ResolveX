@@ -15,6 +15,8 @@ import {
   type ResolutionPlan,
   type TriageAnalysis,
 } from '@/lib/types'
+import { buildImageAssessmentReport } from '@/lib/intelligence/image-assessment'
+export { buildImageAssessmentReport } from '@/lib/intelligence/image-assessment'
 
 export interface VoiceTurn {
   speaker: 'student' | 'operator'
@@ -136,10 +138,12 @@ function matchBestScenario(fullText: string): { scenario: CampusScenarioRule | n
     const matched = scenario.keywords.filter((kw) => matchesKeyword(lower, kw))
     if (matched.length === 0) continue
 
-    // Prioritize higher severity emergencies + multi-keyword hits + multi-word phrase precision
     const phraseWeight = matched.reduce((acc, kw) => acc + (kw.includes(' ') ? 3 : 1.5), 0)
     const urgencyBoost = scenario.isEmergency ? 2 : scenario.dbPriority === 'high' ? 0.6 : 0
-    const score = phraseWeight + urgencyBoost
+    // Sparks + switchboard electrical origin takes precedence over standalone smoke when both co-occur
+    const originTieBreak =
+      scenario.number === 1 && /\b(spark|sparks|sparking|switchboard|short circuit|wire)\b/i.test(lower) ? 1.5 : 0
+    const score = phraseWeight + urgencyBoost + originTieBreak
 
     if (score > bestScore) {
       bestScore = score
@@ -339,18 +343,59 @@ function summarizeIssue(text: string, scenario: CampusScenarioRule | null): stri
   return scenario ? scenario.title : 'General Campus Support Request'
 }
 
-function inferUnknownDepartment(text: string): { displayDepartment: string; coreDepartment: DepartmentName; category: string } {
+function inferUnknownDepartment(text: string): {
+  displayDepartment: string
+  coreDepartment: DepartmentName
+  category: string
+  recommendedAction: string
+} {
   const lower = text.toLowerCase()
-  if (/\b(bus|transport|fee|exam|id|admission|schedule|office|clerk|portal|canteen|mess)\b/.test(lower)) {
-    return { displayDepartment: 'Campus Administration', coreDepartment: 'Administration', category: 'General Campus Support' }
+  if (/\b(fan|ceiling fan|pankha|bulb|tube light|switch|power)\b/.test(lower)) {
+    return {
+      displayDepartment: 'Electrical',
+      coreDepartment: 'Electrical',
+      category: 'Electrical Fixture Fault',
+      recommendedAction: 'Assign Electrical fixture technician to inspect wiring, regulator, or capacitor unit.',
+    }
   }
-  if (/\b(guard|gate|dog|animal|stray|lock|dark|light|street|security)\b/.test(lower)) {
-    return { displayDepartment: 'Campus Security & Operations', coreDepartment: 'Security', category: 'Campus Safety & General Support' }
+  if (/\b(ac|air condition|cooler|elevator|lift|door|lock|window|hostel room)\b/.test(lower)) {
+    return {
+      displayDepartment: 'Maintenance',
+      coreDepartment: 'Hostel',
+      category: 'Campus Facility Maintenance',
+      recommendedAction: 'Dispatch Maintenance technician for on-site inspection and hardware repair.',
+    }
+  }
+  if (/\b(bus|transport|fee|exam|id|admission|schedule|office|clerk|portal|canteen|mess)\b/.test(lower)) {
+    return {
+      displayDepartment: 'Campus Administration',
+      coreDepartment: 'Administration',
+      category: 'General Campus Support',
+      recommendedAction: 'Assign Administrative Coordinator to review the request and coordinate follow-up action.',
+    }
+  }
+  if (/\b(guard|gate|dog|animal|stray|dark|street|security)\b/.test(lower)) {
+    return {
+      displayDepartment: 'Campus Security & Operations',
+      coreDepartment: 'Security',
+      category: 'Campus Safety & General Support',
+      recommendedAction: 'Alert Campus Security Desk to inspect the reported area and log patrol verification.',
+    }
   }
   if (/\b(lab|computer|printer|software|screen|network|app)\b/.test(lower)) {
-    return { displayDepartment: 'IT Services', coreDepartment: 'IT', category: 'General Technical Support' }
+    return {
+      displayDepartment: 'IT Services',
+      coreDepartment: 'IT',
+      category: 'General Technical Support',
+      recommendedAction: 'Assign IT Services support specialist to troubleshoot hardware/network diagnostics.',
+    }
   }
-  return { displayDepartment: 'Campus Facilities & Operations', coreDepartment: 'Hostel', category: 'General Campus Support' }
+  return {
+    displayDepartment: 'Campus Facilities & Operations',
+    coreDepartment: 'Hostel',
+    category: 'General Campus Support',
+    recommendedAction: 'Assign Campus Facilities Coordinator for physical assessment and department routing.',
+  }
 }
 
 function buildExecutiveSummary(params: {
@@ -375,7 +420,7 @@ function buildExecutiveSummary(params: {
   if (params.severityNote && impactNotes.length === 0) impactNotes.push(params.severityNote)
 
   const impactClause = impactNotes.length > 0 ? ` (${impactNotes.join('; ')})` : ''
-  return `Resolvex Campus Intelligence Engine classified "${params.title}" under ${params.category} at ${params.locationCombined || 'campus premises'}${impactClause}. Assigned to ${params.displayDepartment} at ${params.priorityLabel} priority (Risk Score ${params.riskScore}/100, Confidence ${Math.round(params.confidence * 100)}%, ETA ${params.eta}). ${params.similarSummary}`
+  return `ResolveX Campus Intelligence Engine classified "${params.title}" under ${params.category} at ${params.locationCombined || 'campus premises'}${impactClause}. Assigned to ${params.displayDepartment} at ${params.priorityLabel} priority (Risk Score ${params.riskScore}/100, Confidence ${Math.round(params.confidence * 100)}%, ETA ${params.eta}). ${params.similarSummary}`
 }
 
 function buildTicketTitle(collected: VoiceCollectedFields, scenario: CampusScenarioRule | null): string {
@@ -437,7 +482,10 @@ export async function processVoiceIntakeWithEngine(input: {
   } else if (affectedCount && affectedCount >= 30 && dbPriority === 'medium') {
     dbPriority = 'high'
     priorityLabel = 'High'
-  } else if (scenario?.number === 6 && /\b(class|lecture|session|ongoing|exam)\b/i.test(combinedText)) {
+  } else if (
+    scenario?.number === 9 &&
+    /\b(ongoing class|class disrupted|currently disrupted|exam|urgent)\b/i.test(combinedText)
+  ) {
     dbPriority = 'high'
     priorityLabel = 'High'
     eta = '2–4 Hours'
@@ -507,7 +555,7 @@ export async function processVoiceIntakeWithEngine(input: {
         scenario.primaryQuestion ||
         `I've categorized this as ${scenario.category} for ${scenario.displayDepartment}. Could you tell me which building or floor is affected?`
     } else if (
-      scenario.number === 3 &&
+      scenario.number === 4 &&
       !alreadyHasBuildingAndSpot &&
       !askedKeys.includes('exact_spot') &&
       responseCount < 2
@@ -515,15 +563,7 @@ export async function processVoiceIntakeWithEngine(input: {
       nextQuestionKey = 'exact_spot'
       nextQuestionText = `I've logged a High-priority Plumbing alert near ${loc.building || 'hostel'}. Which exact floor or room is affected, and is water flooding the corridor?`
     } else if (
-      scenario.number === 6 &&
-      !severityNote &&
-      !askedKeys.includes('classroom_impact') &&
-      responseCount < 2
-    ) {
-      nextQuestionKey = 'classroom_impact'
-      nextQuestionText = `Got it — ${scenario.category} at ${locationCombined || 'classroom'} routed to ${scenario.displayDepartment}. Is a lecture or class currently affected?`
-    } else if (
-      scenario.number === 13 &&
+      scenario.number === 14 &&
       !alreadyHasAnyLocation &&
       !askedKeys.includes('water_scope')
     ) {
@@ -615,6 +655,11 @@ export async function processVoiceIntakeWithEngine(input: {
     similarSummary: dbSimilar.summary,
   })
 
+  const recommendedAction =
+    scenario?.recommendedAction ??
+    unknownInference?.recommendedAction ??
+    `Assign ${displayDepartment} specialist to inspect ${finalLocation} within ${eta}.`
+
   const ownerInfo = departmentDirectory[coreDepartment] ?? departmentDirectory.Administration
   const analysis: IntelligenceTicketAnalysis = {
     category,
@@ -627,6 +672,7 @@ export async function processVoiceIntakeWithEngine(input: {
     escalationLevel,
     summary: executiveSummary,
     executiveSummary,
+    recommendedAction,
     reasoning: `${category} detected across caller report at ${finalLocation}; assigned to ${displayDepartment} (${ownerInfo.owner}) with ${priorityLabel} priority and ${eta} ETA.`,
     safetyRisk: Boolean(scenario?.safetyRisk || smokeVisible === true || evacuationRequired === true),
     isEmergency,
@@ -634,7 +680,7 @@ export async function processVoiceIntakeWithEngine(input: {
     confidence,
     riskScore,
     affectedArea,
-    similarReportsCount: dbSimilar.count > 0 ? dbSimilar.count : 1,
+    similarReportsCount: dbSimilar.count,
     similarComplaintSummary: dbSimilar.summary,
     estimatedImpactStudents: affectedCount ?? (isEmergency ? 28 : dbPriority === 'high' ? 18 : 6),
     selfHelp: scenario?.selfHelp ?? [
@@ -647,8 +693,8 @@ export async function processVoiceIntakeWithEngine(input: {
 
   const readyReply =
     language === 'Bilingual (Hindi + English)'
-      ? `Understood. Resolvex Campus Intelligence Engine has analyzed your ${category} report at ${finalLocation} (${priorityLabel} priority, ETA ${eta}) and prepared your ticket for review.`
-      : `Understood. I have analyzed this ${category} issue at ${finalLocation} and prepared a ${priorityLabel}-priority ticket for ${displayDepartment} (ETA: ${eta}).`
+      ? `Understood. ResolveX Campus Intelligence Engine has analyzed your ${category} report at ${finalLocation} (${priorityLabel} priority, ETA ${eta}) and prepared your complaint draft for manual review.`
+      : `Understood. I have prepared a ${priorityLabel}-priority ${category} complaint draft for ${displayDepartment} (ETA: ${eta}). Please review and submit manually below.`
 
   const trace: IntelligenceDebugTrace = {
     engineName: 'Resolvex Campus Intelligence Engine',
@@ -676,6 +722,8 @@ export async function analyzeComplaintOffline(input: {
   details?: string
   isEmergency?: boolean
   languageHint?: 'en-IN' | 'hi-IN'
+  imageName?: string
+  imageSizeBytes?: number
 }): Promise<IntelligenceTicketAnalysis> {
   const combined = `${input.title} ${input.location} ${input.details ?? ''}`.trim()
   const turn = await processVoiceIntakeWithEngine({
@@ -697,9 +745,21 @@ export async function analyzeComplaintOffline(input: {
   if (turn.analysis) {
     if (input.isEmergency) {
       turn.analysis.priority = 'critical'
-      turn.analysis.priorityLabel = 'Critical'
+      if (turn.analysis.priorityLabel !== 'Emergency') {
+        turn.analysis.priorityLabel = 'Critical'
+      }
       turn.analysis.isEmergency = true
       turn.analysis.riskScore = Math.max(92, turn.analysis.riskScore ?? 95)
+    }
+    if (input.imageName) {
+      turn.analysis.imageAssessment = buildImageAssessmentReport({
+        imageName: input.imageName,
+        fileSizeBytes: input.imageSizeBytes,
+        title: input.title,
+        location: input.location,
+        details: input.details,
+        analysis: turn.analysis,
+      })
     }
     return turn.analysis
   }
@@ -708,7 +768,7 @@ export async function analyzeComplaintOffline(input: {
   const { scenario, matchedKeywords } = matchBestScenario(combined)
   const coreDept = scenario?.coreDepartment ?? 'Administration'
   const ownerInfo = departmentDirectory[coreDept]
-  return {
+  const fallbackAnalysis: IntelligenceTicketAnalysis = {
     category: scenario?.category ?? 'General Campus Support',
     department: coreDept,
     displayDepartment: scenario?.displayDepartment ?? 'Campus Administration',
@@ -723,22 +783,36 @@ export async function analyzeComplaintOffline(input: {
     estimatedResolutionText: scenario?.eta ?? '24 Hours',
     escalationLevel: 'Priority Department Queue',
     summary: `${input.title} at ${input.location}.`,
-    executiveSummary: `Resolvex Campus Intelligence Engine routed "${input.title}" at ${input.location} to ${scenario?.displayDepartment ?? 'Campus Administration'}.`,
-    reasoning: `Routed via Resolvex Campus Intelligence Engine based on complaint context and location.`,
+    executiveSummary: `ResolveX Campus Intelligence Engine routed "${input.title}" at ${input.location} to ${scenario?.displayDepartment ?? 'Campus Administration'}.`,
+    recommendedAction:
+      scenario?.recommendedAction ??
+      `Assign ${scenario?.displayDepartment ?? 'Campus Administration'} team to inspect ${input.location}.`,
+    reasoning: `Routed via ResolveX Campus Intelligence Engine based on complaint context and location.`,
     safetyRisk: Boolean(input.isEmergency || scenario?.safetyRisk),
     isEmergency: Boolean(input.isEmergency || scenario?.isEmergency),
     emergencyKeywords: matchedKeywords,
     confidence: 0.93,
     riskScore: input.isEmergency ? 95 : scenario?.baseRiskScore ?? 48,
     affectedArea: input.location,
-    similarReportsCount: 1,
-    similarComplaintSummary: 'Evaluated against campus incident records.',
+    similarReportsCount: 0,
+    similarComplaintSummary: 'First reported issue of this pattern in active campus records.',
     estimatedImpactStudents: input.isEmergency ? 25 : 8,
     selfHelp: scenario?.selfHelp ?? ['Keep your ticket ID ready for campus support verification.'],
     detectedLanguage: detectLanguage(combined, input.languageHint === 'hi-IN' ? 'Hindi' : 'English'),
     owner: ownerInfo.owner,
     engine: 'resolvex-campus-intelligence-engine',
   }
+  if (input.imageName) {
+    fallbackAnalysis.imageAssessment = buildImageAssessmentReport({
+      imageName: input.imageName,
+      fileSizeBytes: input.imageSizeBytes,
+      title: input.title,
+      location: input.location,
+      details: input.details,
+      analysis: fallbackAnalysis,
+    })
+  }
+  return fallbackAnalysis
 }
 
 export function generateStaffWorkPlanOffline(ticket: {
@@ -871,53 +945,103 @@ export function generateExecutiveBriefOffline(payload: {
   departments: { name: string; open: number; avgHours: number; sla: number }[]
   topLocations: { location: string; count: number }[]
 }): AdminInsights & { engine: 'resolvex-campus-intelligence-engine' } {
+  if (payload.total === 0) {
+    return {
+      headline: 'ResolveX Campus Intelligence Engine is active with 0 open complaints across all 6 departments.',
+      summaryBullets: [
+        'All 6 campus operational departments (Electrical, Plumbing/Maintenance, IT, Hostel, Administration, Security) are online and ready for intake.',
+        '0 critical safety incidents and 0 overdue SLA escalations active right now.',
+        'Real-time complaint analytics, location heatmaps, and executive recommendations populate automatically upon student submissions.',
+      ],
+      recommendedPriority: 'System Standby — ready to receive live student voice and portal reports.',
+      findings: [
+        {
+          title: 'Department SLA Baseline',
+          detail: 'All 6 departments are operating at 100% SLA readiness with empty active queues.',
+          severity: 'positive',
+          department: 'All Departments',
+        },
+        {
+          title: '24h / 48h / 72h Escalation Watch',
+          detail: '0 overdue tickets in Tier 1, Tier 2, or Tier 3 escalation.',
+          severity: 'positive',
+          department: 'Administration',
+        },
+        {
+          title: 'Campus Safety Status',
+          detail: 'Emergency Response Team and Security Control report zero active hazards.',
+          severity: 'positive',
+          department: 'Security',
+        },
+      ],
+      recommendations: [
+        {
+          action: 'Open Student Portal to report an issue or initiate a Talk To ResolveX voice complaint.',
+          owner: 'Student / Intake Desk',
+          impact: 'New tickets automatically trigger routing, Staff dispatch, and live Campus Analytics.',
+        },
+      ],
+      engine: 'resolvex-campus-intelligence-engine',
+    }
+  }
+
   const lowestSlaDept = [...payload.departments].sort((a, b) => a.sla - b.sla)[0]
   const fastestDept = [...payload.departments].sort((a, b) => a.avgHours - b.avgHours)[0]
   const topHotspot = payload.topLocations[0]
   const avgSla =
     payload.departments.length > 0
       ? Math.round(payload.departments.reduce((s, d) => s + d.sla, 0) / payload.departments.length)
-      : 94
+      : 100
 
   return {
-    headline: `Resolvex Campus Intelligence reports ${Math.round((payload.resolved / Math.max(1, payload.total)) * 100)}% resolution across ${payload.total} complaints (${avgSla}% average SLA compliance).`,
+    headline: `ResolveX Campus Intelligence reports ${Math.round((payload.resolved / Math.max(1, payload.total)) * 100)}% resolution across ${payload.total} complaint${payload.total === 1 ? '' : 's'} (${avgSla}% average SLA compliance).`,
     summaryBullets: [
       `${payload.emergencyCount} critical/emergency issue${payload.emergencyCount === 1 ? '' : 's'} prioritized for immediate dispatch.`,
-      `${topHotspot?.location ?? 'Hostel Block C'} accounts for the highest ticket density (${topHotspot?.count ?? 0} reports).`,
-      `Fastest turnaround achieved by ${fastestDept?.name ?? 'Security'} averaging ${fastestDept?.avgHours ?? 4}h.`,
+      topHotspot
+        ? `${topHotspot.location} accounts for the highest ticket density (${topHotspot.count} report${topHotspot.count === 1 ? '' : 's'}).`
+        : 'Complaints are distributed across campus zones without single-building concentration.',
+      fastestDept && payload.resolved > 0
+        ? `Fastest turnaround achieved by ${fastestDept.name} averaging ${fastestDept.avgHours}h.`
+        : 'Awaiting initial ticket closures to benchmark resolution turnaround velocity.',
       payload.escalatedCount === 0
         ? 'All open queues are within 24h–72h SLA thresholds.'
         : `${payload.escalatedCount} overdue issue${payload.escalatedCount === 1 ? '' : 's'} escalated for leadership review.`,
     ],
-    recommendedPriority: `Preventive ${lowestSlaDept?.name ?? 'Electrical'} audit around ${topHotspot?.location ?? 'Hostel Block C'}.`,
+    recommendedPriority: topHotspot
+      ? `Targeted ${lowestSlaDept?.name ?? 'Electrical'} review around ${topHotspot.location}.`
+      : `Monitor ${lowestSlaDept?.name ?? 'Electrical'} active queue progress.`,
     findings: [
       {
-        title: `${lowestSlaDept?.name ?? 'Plumbing'} workload monitor`,
-        detail: `${lowestSlaDept?.sla ?? 88}% SLA adherence across ${lowestSlaDept?.open ?? 0} active complaints (avg ${lowestSlaDept?.avgHours ?? 18}h).`,
-        severity: (lowestSlaDept?.sla ?? 90) < 82 ? 'risk' : 'watch',
-        department: lowestSlaDept?.name ?? 'Plumbing',
+        title: `${lowestSlaDept?.name ?? 'Electrical'} workload monitor`,
+        detail: `${lowestSlaDept?.sla ?? 100}% SLA adherence across ${lowestSlaDept?.open ?? 0} active complaints (avg ${lowestSlaDept?.avgHours ?? 0}h).`,
+        severity: (lowestSlaDept?.sla ?? 100) < 82 ? 'risk' : 'watch',
+        department: lowestSlaDept?.name ?? 'Electrical',
       },
       {
-        title: `Hotspot activity at ${topHotspot?.location ?? 'Campus Blocks'}`,
-        detail: `${topHotspot?.count ?? 0} logged incidents concentrated at this location.`,
+        title: topHotspot ? `Hotspot activity at ${topHotspot.location}` : 'Campus zone distribution',
+        detail: topHotspot
+          ? `${topHotspot.count} logged incident${topHotspot.count === 1 ? '' : 's'} concentrated at this location.`
+          : 'No hotspot concentration detected yet.',
         severity: 'watch',
         department: 'Hostel',
       },
       {
         title: `${fastestDept?.name ?? 'Security'} SLA benchmark`,
-        detail: `${fastestDept?.sla ?? 96}% on-time resolution velocity.`,
+        detail: `${fastestDept?.sla ?? 100}% on-time SLA adherence.`,
         severity: 'positive',
         department: fastestDept?.name ?? 'Security',
       },
     ],
     recommendations: [
       {
-        action: `Schedule targeted maintenance check at ${topHotspot?.location ?? 'Hostel Block C'}.`,
-        owner: `Head of ${lowestSlaDept?.name ?? 'Electrical'}`,
-        impact: 'Prevents recurring complaints and raises SLA compliance above 92%.',
+        action: topHotspot
+          ? `Schedule preventive maintenance inspection at ${topHotspot.location}.`
+          : 'Maintain active SLA monitoring across open tickets.',
+        owner: `Head · ${lowestSlaDept?.name ?? 'Electrical'}`,
+        impact: 'Prevents recurring complaints and keeps Campus Health Score high.',
       },
       {
-        action: 'Clear escalated queue items before the 48h administration threshold.',
+        action: 'Resolve escalated queue items before the 48h administration threshold.',
         owner: 'Administrative Officer',
         impact: 'Maintains Campus Health Score above 90/100.',
       },
@@ -931,8 +1055,8 @@ export function computeEscalationTier(hoursElapsed: number, status: Complaint['s
   escalatedTo?: string
 } {
   if (status === 'resolved') return { tier: 0 }
-  if (hoursElapsed >= 72) return { tier: 3, escalatedTo: 'Principal (Prof. S. K. Sharma)' }
-  if (hoursElapsed >= 48) return { tier: 2, escalatedTo: 'Administrative Officer (Dr. Kavita Rao)' }
+  if (hoursElapsed >= 72) return { tier: 3, escalatedTo: 'Principal Office' }
+  if (hoursElapsed >= 48) return { tier: 2, escalatedTo: 'Administrative Officer' }
   if (hoursElapsed >= 24) return { tier: 1, escalatedTo: 'Department Head' }
   return { tier: 0 }
 }

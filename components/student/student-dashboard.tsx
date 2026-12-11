@@ -42,9 +42,8 @@ export function StudentDashboard({
 
   const activeStudent = currentUser?.role === 'student' ? currentUser : accounts.find((a) => a.role === 'student')
   const myComplaints = useMemo(() => {
-    if (!activeStudent) return complaints
-    const owned = complaints.filter((c) => c.studentId === activeStudent.id)
-    return owned.length > 0 ? owned : complaints
+    if (!activeStudent) return []
+    return complaints.filter((c) => c.studentId === activeStudent.id)
   }, [complaints, activeStudent])
 
   const [greeting, setGreeting] = useState('Good Morning')
@@ -93,22 +92,34 @@ export function StudentDashboard({
     (c) => c.status === 'resolved' && c.verificationStatus === 'pending',
   ).length
 
+  const resolvedWithHoursCount = useMemo(
+    () => myComplaints.filter((c) => typeof c.resolutionHours === 'number').length,
+    [myComplaints],
+  )
+
   const avgResolutionHours = useMemo(() => {
     const resolvedWithHours = myComplaints.filter((c) => typeof c.resolutionHours === 'number')
-    if (resolvedWithHours.length === 0) return 16
+    if (resolvedWithHours.length === 0) return 0
     return Math.round(
       resolvedWithHours.reduce((s, c) => s + (c.resolutionHours ?? 0), 0) / resolvedWithHours.length,
     )
   }, [myComplaints])
 
   const campusHealthScore = useMemo(() => {
+    if (complaints.length === 0) return 100
     const escalated = complaints.filter((c) => c.escalationTier > 0 && c.status !== 'resolved').length
     const criticalOpen = complaints.filter((c) => c.priority === 'critical' && c.status !== 'resolved').length
     return Math.max(48, Math.min(99, 98 - escalated * 5 - criticalOpen * 3))
   }, [complaints])
 
   const campusHealthLabel =
-    campusHealthScore >= 85 ? 'Excellent' : campusHealthScore >= 70 ? 'Stable' : 'Active Response'
+    complaints.length === 0
+      ? 'Ready'
+      : campusHealthScore >= 85
+        ? 'Excellent'
+        : campusHealthScore >= 70
+          ? 'Stable'
+          : 'Active Response'
 
   const studentNotifications = notifications.filter(
     (n) => n.recipientRole === 'student' || (activeStudent && n.recipientId === activeStudent.id),
@@ -226,9 +237,9 @@ export function StudentDashboard({
             <div className="lg:pl-8">
               <Stat
                 label="Average Resolution Time"
-                value={<CountUpNumber value={avgResolutionHours} suffix="h" />}
+                value={resolvedWithHoursCount > 0 ? <CountUpNumber value={avgResolutionHours} suffix="h" /> : '—'}
                 tone="copper"
-                hint="Campus SLA benchmark: 24h"
+                hint={resolvedWithHoursCount > 0 ? 'Campus SLA benchmark: 24h' : 'Calculated upon resolution'}
               />
             </div>
             <div className="lg:pl-8">
@@ -320,6 +331,39 @@ export function StudentDashboard({
           ) : (
             <>
               {/* PRIMARY FOCUS: Current Active Issue Visual Hero */}
+              {myComplaints.length === 0 ? (
+                <Card className="p-9 text-center sm:p-12">
+                  <p className="text-[11px] font-semibold tracking-[0.16em] text-copper uppercase">
+                    ResolveX Campus Intake Ready
+                  </p>
+                  <h2 className="mt-2 font-serif text-2xl font-semibold tracking-tight sm:text-3xl">
+                    No active complaints logged yet
+                  </h2>
+                  <p className="mx-auto mt-2.5 max-w-md text-xs leading-relaxed text-muted-foreground sm:text-sm">
+                    Speak naturally in English, Hindi, or Hinglish using Talk To ResolveX or submit a written complaint
+                    with optional photo evidence.
+                  </p>
+                  <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setVoiceOpen(true)}
+                      className="inline-flex h-11 items-center gap-2 rounded-xl bg-accent-soft px-5 text-xs font-semibold text-copper transition-colors hover:bg-copper hover:text-white"
+                    >
+                      <Mic className="size-4" aria-hidden />
+                      Talk To ResolveX
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openNewComplaint(false)}
+                      className="inline-flex h-11 items-center gap-2 rounded-xl bg-primary px-5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary/90"
+                    >
+                      <Plus className="size-4" aria-hidden />
+                      Report an Issue
+                    </button>
+                  </div>
+                </Card>
+              ) : null}
+
               {selected && (
                 <section id="active-issue-hero" aria-label="Current active issue" className="scroll-mt-24">
                   <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -411,7 +455,7 @@ export function StudentDashboard({
                             },
                             {
                               label: 'Similar Incidents',
-                              value: `${selected.similarReportsCount ?? 14} related incidents`,
+                              value: `${selected.similarReportsCount ?? 0} related incidents`,
                             },
                             {
                               label: 'Current Queue Position',

@@ -12,13 +12,17 @@ export async function POST(req: Request) {
     }
 
     const body = await req.json()
-    const id = await createComplaintInSupabase({
+    const created = await createComplaintInSupabase({
       ...body,
       studentId: session.userId,
       studentName: session.name,
       studentRollNo: session.rollNo ?? 'STUDENT',
     })
-    return Response.json({ ok: true, id })
+    return Response.json({
+      ok: true,
+      id: created.id,
+      emailNotifications: created.emailNotifications,
+    })
   } catch (err) {
     return Response.json(
       { ok: false, error: err instanceof Error ? err.message : 'Could not save complaint to Supabase.' },

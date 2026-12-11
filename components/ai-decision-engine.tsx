@@ -73,7 +73,7 @@ export function AiAnalysisPipeline({
     {
       num: '05',
       title: 'Searching Similar Cases',
-      doneText: result ? `${result.similarReportsCount ?? 14} Related Incidents Found` : 'Historical Patterns Matched',
+      doneText: result ? `${result.similarReportsCount ?? 0} Related Incidents Found` : 'Historical Patterns Checked',
     },
   ]
 
@@ -425,7 +425,7 @@ export function AiResolutionEngineShowcase() {
                           <div className="rounded-2xl border border-border/75 bg-background p-4 shadow-[0_6px_16px_-10px_rgba(19,38,56,0.1)]">
                             <dt className="text-[11px] text-muted-foreground uppercase">Similar Issues</dt>
                             <dd className="mt-1 font-mono text-sm font-semibold text-foreground">
-                              {result.similarReportsCount ?? 14} Found
+                              {result.similarReportsCount ?? 0} Found
                             </dd>
                           </div>
 
@@ -459,7 +459,7 @@ export function AiResolutionEngineShowcase() {
                           <ul className="mt-3 flex flex-col gap-2">
                             {(result.insightsObservations && result.insightsObservations.length > 0
                               ? result.insightsObservations
-                              : [result.summary, result.reasoning]
+                              : [result.executiveSummary ?? result.summary, result.recommendedAction ?? result.reasoning]
                             ).map((obs) => (
                               <li key={obs} className="flex items-start gap-2.5 text-xs leading-relaxed text-foreground/90">
                                 <span aria-hidden className="mt-1.5 size-1.5 shrink-0 rounded-full bg-copper" />
@@ -467,6 +467,12 @@ export function AiResolutionEngineShowcase() {
                               </li>
                             ))}
                           </ul>
+                          {result.recommendedAction && (
+                            <p className="mt-3 border-t border-border/50 pt-3 text-xs leading-relaxed text-foreground">
+                              <strong className="text-copper uppercase">Recommended Action: </strong>
+                              {result.recommendedAction}
+                            </p>
+                          )}
                         </div>
                       </div>
                     )}

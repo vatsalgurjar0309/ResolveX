@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Camera,
   Check,
   CheckCircle2,
   Clock,
@@ -16,6 +17,8 @@ import {
   Send,
   ShieldAlert,
   Square,
+  Trash2,
+  Upload,
   Volume2,
   VolumeX,
   XCircle,
@@ -30,6 +33,8 @@ import type {
   VoiceTurn,
 } from '@/lib/intelligence/engine'
 import { PriorityLabel } from '@/components/cas-ui'
+import { ImageAssessmentPanel } from '@/components/student/image-assessment-panel'
+import { buildImageAssessmentReport } from '@/lib/intelligence/image-assessment'
 
 type VoicePhase =
   | 'ready'
@@ -137,6 +142,8 @@ export function VoiceAssistantDialog({
     building: string
     isEmergency: boolean
     voiceUsed: boolean
+    imageDataUrl?: string
+    imageName?: string
     analysis: TriageAnalysis & { similarReportsCount?: number; estimatedImpactStudents?: number }
   }) => Promise<string | null>
   onCompletedTicket?: (complaintId: string) => void
@@ -148,6 +155,7 @@ export function VoiceAssistantDialog({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const recorderChunksRef = useRef<Blob[]>([])
   const recorderStreamRef = useRef<MediaStream | null>(null)
+  const imageInputRef = useRef<HTMLInputElement>(null)
   const voiceSessionIdRef = useRef<string>(`vs-${Date.now()}`)
 
   const latestTranscriptRef = useRef('')
@@ -168,7 +176,7 @@ export function VoiceAssistantDialog({
   const [typedReply, setTypedReply] = useState('')
   const [liveCaption, setLiveCaption] = useState('')
   const [operatorPrompt, setOperatorPrompt] = useState(
-    'Hello, I am the Resolvex Campus Intelligence Engine. Tap the microphone when ready and describe your issue.',
+    'Hello, I am the ResolveX Campus Intelligence Engine. Tap the microphone when ready and describe your issue.',
   )
   const [speaking, setSpeaking] = useState(false)
 
@@ -182,6 +190,9 @@ export function VoiceAssistantDialog({
   const [createdTicketId, setCreatedTicketId] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [bars, setBars] = useState<number[]>(() => Array.from({ length: 24 }, () => 16))
+  const [imageDataUrl, setImageDataUrl] = useState<string | undefined>()
+  const [imageName, setImageName] = useState<string | undefined>()
+  const [imageSizeBytes, setImageSizeBytes] = useState<number | undefined>()
 
   // Editable review state
   const [editTitle, setEditTitle] = useState('')
@@ -333,7 +344,7 @@ export function VoiceAssistantDialog({
     setLiveCaption('')
     setTypedReply('')
     setOperatorPrompt(
-      'Hello, I am the Resolvex Campus Intelligence Engine. Tap the microphone when ready and describe your issue.',
+      'Hello, I am the ResolveX Campus Intelligence Engine. Tap the microphone when ready and describe your issue.',
     )
     setSpeaking(false)
     setHistory([])
@@ -344,6 +355,9 @@ export function VoiceAssistantDialog({
     setAnalysis(null)
     setCreatedTicketId(null)
     setSubmitting(false)
+    setImageDataUrl(undefined)
+    setImageName(undefined)
+    setImageSizeBytes(undefined)
   }, [stopSpeechHardware])
 
   useEffect(() => {
@@ -921,6 +935,25 @@ export function VoiceAssistantDialog({
     }
   }
 
+  function handleDraftImageUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    if (!file) return
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Image must be under 2 MB.')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setImageDataUrl(reader.result)
+        setImageName(file.name)
+        setImageSizeBytes(file.size)
+        setError(null)
+      }
+    }
+    reader.readAsDataURL(file)
+  }
+
   async function handleFinalSubmit() {
     if (!analysis) return
     setSubmitting(true)
@@ -939,6 +972,8 @@ export function VoiceAssistantDialog({
         building,
         isEmergency: Boolean(emergencyDetected || analysis.isEmergency),
         voiceUsed: true,
+        imageDataUrl,
+        imageName,
         analysis,
       })
 
@@ -1031,7 +1066,7 @@ export function VoiceAssistantDialog({
           </span>
           <div>
             <p className="text-[11px] font-semibold tracking-[0.18em] text-copper uppercase">
-              Resolvex Campus Intelligence Engine
+              ResolveX Campus Intelligence Engine
             </p>
             <p className="text-xs text-muted-foreground tabular-nums">
               {textInputMode ? 'Text Input Mode' : 'Voice Call Active'} · {formatDuration(callSeconds)}
@@ -1456,6 +1491,17 @@ export function VoiceAssistantDialog({
                 </dd>
               </div>
 
+              {analysis.recommendedAction && (
+                <div className="rounded-2xl bg-accent-soft/55 px-5 py-3.5 sm:col-span-2">
+                  <dt className="text-[11px] font-medium tracking-wider text-copper uppercase">
+                    Recommended Action
+                  </dt>
+                  <dd className="mt-1 text-xs font-medium leading-relaxed text-foreground">
+                    {analysis.recommendedAction}
+                  </dd>
+                </div>
+              )}
+
               <div className="rounded-2xl bg-surface/55 px-5 py-3.5 sm:col-span-2">
                 <dt className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
                   Escalation Recommendation
@@ -1476,6 +1522,60 @@ export function VoiceAssistantDialog({
                 </div>
               )}
             </dl>
+
+            {/* Optional Image Upload & Intake Assessment */}
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handleDraftImageUpload}
+              className="hidden"
+            />
+            {imageDataUrl && imageName ? (
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+                    Optional Image Assessment Attached
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImageDataUrl(undefined)
+                      setImageName(undefined)
+                      setImageSizeBytes(undefined)
+                      if (imageInputRef.current) imageInputRef.current.value = ''
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-danger-soft px-2.5 py-1 text-[11px] font-semibold text-danger"
+                  >
+                    <Trash2 className="size-3" aria-hidden />
+                    Remove Image
+                  </button>
+                </div>
+                <ImageAssessmentPanel
+                  report={buildImageAssessmentReport({
+                    imageName,
+                    fileSizeBytes: imageSizeBytes,
+                    title: collected.title || collected.issueSummary || editTitle,
+                    location: collected.locationCombined || editBuilding,
+                    details: collected.rawDetails || editDetails,
+                    analysis,
+                  })}
+                  imageDataUrl={imageDataUrl}
+                  complaintTitle={collected.title || collected.issueSummary || editTitle}
+                  complaintLocation={collected.locationCombined || editBuilding}
+                />
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => imageInputRef.current?.click()}
+                className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-border bg-surface/35 px-4 py-3 text-xs font-medium text-muted-foreground transition-colors hover:border-copper hover:bg-surface/65 hover:text-foreground"
+              >
+                <Camera className="size-4 text-copper" aria-hidden />
+                <span>Attach optional image for intake assessment (manual review)</span>
+                <Upload className="size-3.5" aria-hidden />
+              </button>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div className="flex items-center gap-2.5">

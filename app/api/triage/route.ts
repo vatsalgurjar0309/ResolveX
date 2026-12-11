@@ -8,6 +8,8 @@ const triageSchema = z.object({
   details: z.string().trim().optional(),
   isEmergency: z.boolean().optional(),
   languageHint: z.enum(['en-IN', 'hi-IN']).optional(),
+  imageName: z.string().trim().max(180).optional(),
+  imageSizeBytes: z.number().nonnegative().optional(),
 })
 
 export async function POST(req: Request) {
@@ -20,7 +22,7 @@ export async function POST(req: Request) {
     const analysis = await analyzeComplaintOffline(parsed.data)
     return NextResponse.json(analysis)
   } catch (err) {
-    console.error('[ResolvexIntelligence][/api/triage] Unexpected error:', err)
+    console.error('[ResolveXIntelligence][/api/triage] Unexpected error:', err)
     return NextResponse.json({ error: 'Unable to process complaint right now.' }, { status: 500 })
   }
 }

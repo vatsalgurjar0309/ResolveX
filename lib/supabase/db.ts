@@ -1,12 +1,18 @@
 import { formatNowLabel, fallbackHash } from '@/lib/auth-utils'
+import {
+  sendComplaintAssignedEmail,
+  sendComplaintCreatedEmail,
+  sendComplaintEscalatedEmail,
+  sendComplaintResolvedEmail,
+  sendStatusUpdatedEmail,
+  type EmailDispatchResult,
+} from '@/lib/email/mailer'
 import { computeEscalationTier } from '@/lib/intelligence/engine'
 import { departmentDirectory } from '@/lib/resolver'
 import {
   seedAccounts,
   seedCategories,
-  seedComplaints,
   seedDepartments,
-  seedNotifications,
   seedStaff,
 } from '@/lib/seed'
 import { getSupabaseServer, getSupabaseEnvStatus } from '@/lib/supabase/server'
@@ -67,6 +73,50 @@ function formatTs(iso?: string | null): string {
   } catch {
     return iso
   }
+}
+
+type DbClient = NonNullable<ReturnType<typeof getSupabaseServer>>
+
+async function lookupUserEmail(sb: DbClient, userId?: string | null): Promise<string> {
+  if (!userId) return ''
+  const { data } = await sb.from('users').select('email').eq('id', userId).maybeSingle()
+  return typeof data?.email === 'string' ? data.email.trim() : ''
+}
+
+async function lookupStaffEmail(sb: DbClient, staffId?: string | null, department?: string | null): Promise<string> {
+  if (staffId) {
+    const { data } = await sb.from('staff').select('email, user_id').eq('id', staffId).maybeSingle()
+    if (data?.email) return String(data.email).trim()
+    if (data?.user_id) {
+      const fromUser = await lookupUserEmail(sb, String(data.user_id))
+      if (fromUser) return fromUser
+    }
+  }
+  if (department) {
+    const { data } = await sb
+      .from('staff')
+      .select('email')
+      .eq('department', department)
+      .eq('active', true)
+      .limit(1)
+    if (data?.[0]?.email) return String(data[0].email).trim()
+  }
+  return ''
+}
+
+async function lookupEscalationRecipients(sb: DbClient, department: string, tier: 1 | 2 | 3): Promise<string[]> {
+  const emails: string[] = []
+  const { data: deptRow } = await sb.from('departments').select('head_email').eq('name', department).maybeSingle()
+  if (deptRow?.head_email) {
+    emails.push(String(deptRow.head_email).trim())
+  }
+  if (tier >= 2 || emails.length === 0) {
+    const { data: adminRows } = await sb.from('users').select('email').eq('role', 'admin')
+    for (const row of adminRows ?? []) {
+      if (row?.email) emails.push(String(row.email).trim())
+    }
+  }
+  return [...new Set(emails.filter(Boolean))]
 }
 
 export async function fetchCampusBootstrap(): Promise<CampusBootstrapResult> {
@@ -153,18 +203,6 @@ export async function fetchCampusBootstrap(): Promise<CampusBootstrapResult> {
     defaultSlaHours: Number(d.default_sla_hours),
     active: Boolean(d.active),
     description: d.description ?? '',
-  }))
-
-  const staff: StaffMember[] = (staffRes.data ?? []).map((s) => ({
-    id: s.id,
-    name: s.name,
-    email: s.email,
-    department: s.department as DepartmentName,
-    designation: s.designation,
-    active: Boolean(s.active),
-    resolvedCount: Number(s.resolved_count),
-    avgResolutionHours: Number(s.avg_resolution_hours),
-    rating: Number(s.rating),
   }))
 
   const categories: CategoryConfig[] = (catsRes.data ?? []).map((c) => ({
@@ -255,14 +293,46 @@ export async function fetchCampusBootstrap(): Promise<CampusBootstrapResult> {
       aiSummary: c.ai_summary ?? '',
       aiReasoning: c.ai_reasoning ?? '',
       aiConfidence: Number(c.ai_confidence ?? 0.92),
-      similarReportsCount: Number(c.similar_reports_count ?? 1),
-      estimatedImpactStudents: Number(c.estimated_impact_students ?? 12),
+      similarReportsCount: Number(c.similar_reports_count ?? 0),
+      estimatedImpactStudents: Number(c.estimated_impact_students ?? 6),
       selfHelp: Array.isArray(c.self_help) ? c.self_help : [],
       resolvedAt: c.resolved_at ? formatTs(c.resolved_at) : undefined,
       resolutionHours: c.resolution_hours != null ? Number(c.resolution_hours) : undefined,
       feedback: feedbackByComplaint.get(c.id),
       remarks,
       timeline,
+    }
+  })
+
+  const staff: StaffMember[] = (staffRes.data ?? []).map((s) => {
+    const deptResolved = complaints.filter((c) => c.department === s.department && c.status === 'resolved')
+    const ownerResolved = deptResolved.filter((c) => c.ownerId === s.id || !c.ownerId)
+    const scopedResolved = ownerResolved.length > 0 ? ownerResolved : deptResolved
+    const resolvedCount = scopedResolved.length
+    const avgResolutionHours =
+      resolvedCount > 0
+        ? Number(
+            (
+              scopedResolved.reduce((sum, c) => sum + (c.resolutionHours ?? 1), 0) / resolvedCount
+            ).toFixed(1),
+          )
+        : 0
+    const rated = scopedResolved.filter((c) => typeof c.feedback?.staffRating === 'number')
+    const rating =
+      rated.length > 0
+        ? Number((rated.reduce((sum, c) => sum + (c.feedback?.staffRating ?? 0), 0) / rated.length).toFixed(1))
+        : 0
+
+    return {
+      id: s.id,
+      name: s.name,
+      email: s.email,
+      department: s.department as DepartmentName,
+      designation: s.designation,
+      active: Boolean(s.active),
+      resolvedCount,
+      avgResolutionHours,
+      rating,
     }
   })
 
@@ -310,7 +380,7 @@ export async function seedSupabaseDatabase() {
   const sb = getSupabaseServer()
   if (!sb) throw new Error('Supabase is not configured in environment variables.')
 
-  // 1. Departments
+  // 1. Departments (clean institutional configuration)
   const { error: deptErr } = await sb.from('departments').upsert(
     seedDepartments.map((d) => ({
       id: d.id,
@@ -325,7 +395,7 @@ export async function seedSupabaseDatabase() {
   )
   if (deptErr) throw new Error(`Departments seed error: ${deptErr.message}`)
 
-  // 2. Users
+  // 2. Users (1 student + 6 department staff + 1 admin)
   const { error: userErr } = await sb.from('users').upsert(
     seedAccounts.map((u) => ({
       id: u.id,
@@ -343,7 +413,7 @@ export async function seedSupabaseDatabase() {
   )
   if (userErr) throw new Error(`Users seed error: ${userErr.message}`)
 
-  // 3. Staff
+  // 3. Department Staff Roster (starts with 0 resolved / clean metrics)
   const deptIdByName = new Map(seedDepartments.map((d) => [d.name, d.id]))
   const { error: staffErr } = await sb.from('staff').upsert(
     seedStaff.map((s) => ({
@@ -363,7 +433,7 @@ export async function seedSupabaseDatabase() {
   )
   if (staffErr) throw new Error(`Staff seed error: ${staffErr.message}`)
 
-  // 4. Categories
+  // 4. Complaint Categories
   const { error: catErr } = await sb.from('complaint_categories').upsert(
     seedCategories.map((c) => ({
       id: c.id,
@@ -375,132 +445,6 @@ export async function seedSupabaseDatabase() {
     { onConflict: 'id' },
   )
   if (catErr) throw new Error(`Categories seed error: ${catErr.message}`)
-
-  // 5. Complaints
-  const { error: compErr } = await sb.from('complaints').upsert(
-    seedComplaints.map((c) => ({
-      id: c.id,
-      title: c.title,
-      description: c.description,
-      category: c.category,
-      location: c.location,
-      building: c.building,
-      status: c.status,
-      priority: c.priority,
-      department_id: deptIdByName.get(c.department) ?? null,
-      department: c.department,
-      owner_id: c.ownerId,
-      owner_name: c.owner,
-      student_id: c.studentId,
-      submitted_by: c.submittedBy,
-      student_roll_no: c.studentRollNo,
-      sla_hours: c.slaHours,
-      estimated_resolution_text: c.estimatedResolutionText,
-      hours_elapsed: c.hoursElapsed,
-      is_emergency: c.isEmergency,
-      emergency_keywords: c.emergencyKeywords,
-      safety_risk: c.safetyRisk,
-      language: c.language,
-      voice_used: Boolean(c.voiceUsed),
-      accepted_by_staff: c.acceptedByStaff,
-      info_requested: c.infoRequested,
-      info_request_prompt: c.infoRequestPrompt ?? null,
-      escalation_tier: c.escalationTier,
-      escalated_to: c.escalatedTo ?? null,
-      verification_status: c.verificationStatus,
-      reopen_count: c.reopenCount,
-      reopen_reason: c.reopenReason ?? null,
-      ai_summary: c.aiSummary,
-      ai_reasoning: c.aiReasoning,
-      ai_confidence: c.priority === 'critical' ? 0.94 : 0.91,
-      similar_reports_count: c.priority === 'critical' ? 14 : 6,
-      estimated_impact_students: c.priority === 'critical' ? 26 : 12,
-      self_help: c.selfHelp,
-      resolved_at: c.resolvedAt ? new Date().toISOString() : null,
-      resolution_hours: c.resolutionHours ?? null,
-      created_at: c.createdAtIso,
-    })),
-    { onConflict: 'id' },
-  )
-  if (compErr) throw new Error(`Complaints seed error: ${compErr.message}`)
-
-  // 6. Complaint Updates (Timeline + Remarks)
-  const updateRows = seedComplaints.flatMap((c) => [
-    ...c.timeline.map((t, idx) => ({
-      id: `${c.id}-tl-${idx + 1}`,
-      complaint_id: c.id,
-      stage: t.stage,
-      label: t.label,
-      detail: t.detail ?? null,
-      actor: c.owner,
-      actor_role: 'system',
-      update_type: 'timeline',
-      done: t.done,
-    })),
-    ...c.remarks.map((r) => ({
-      id: `${c.id}-${r.id}`,
-      complaint_id: c.id,
-      stage: c.status,
-      label: r.text,
-      detail: r.text,
-      actor: r.author,
-      actor_role: r.role,
-      update_type: r.type,
-      done: true,
-    })),
-  ])
-  const { error: updErr } = await sb.from('complaint_updates').upsert(updateRows, { onConflict: 'id' })
-  if (updErr) throw new Error(`Complaint updates seed error: ${updErr.message}`)
-
-  // 7. Feedback
-  const fbRows = seedComplaints
-    .filter((c) => c.feedback)
-    .map((c) => ({
-      id: `fb-${c.id}`,
-      complaint_id: c.id,
-      student_id: c.studentId,
-      staff_id: c.ownerId,
-      staff_rating: c.feedback!.staffRating,
-      resolution_satisfaction: c.feedback!.resolutionSatisfaction,
-      service_quality_feedback: c.feedback!.serviceQualityFeedback,
-    }))
-  if (fbRows.length > 0) {
-    const { error: fbErr } = await sb.from('feedback').upsert(fbRows, { onConflict: 'id' })
-    if (fbErr) throw new Error(`Feedback seed error: ${fbErr.message}`)
-  }
-
-  // 8. Escalations
-  const escRows = seedComplaints
-    .filter((c) => c.escalationTier > 0)
-    .map((c) => ({
-      id: `esc-${c.id}-t${c.escalationTier}`,
-      complaint_id: c.id,
-      tier: c.escalationTier,
-      escalated_to: c.escalatedTo ?? 'Department Head',
-      reason: c.aiReasoning,
-      hours_elapsed: c.hoursElapsed,
-      resolved: c.status === 'resolved',
-    }))
-  if (escRows.length > 0) {
-    const { error: escErr } = await sb.from('escalations').upsert(escRows, { onConflict: 'id' })
-    if (escErr) throw new Error(`Escalations seed error: ${escErr.message}`)
-  }
-
-  // 9. Notifications
-  const { error: notifErr } = await sb.from('notifications').upsert(
-    seedNotifications.map((n) => ({
-      id: n.id,
-      recipient_role: n.recipientRole,
-      recipient_id: n.recipientId ?? null,
-      complaint_id: n.complaintId,
-      title: n.title,
-      message: n.message,
-      kind: n.kind,
-      read: n.read,
-    })),
-    { onConflict: 'id' },
-  )
-  if (notifErr) throw new Error(`Notifications seed error: ${notifErr.message}`)
 }
 
 export async function authenticateSupabaseUser(identifier: string, password: string, expectedRole?: UserRole) {
@@ -627,7 +571,7 @@ export async function createComplaintInSupabase(payload: {
 
   const { data: staffRows } = await sb
     .from('staff')
-    .select('id, name')
+    .select('id, name, email')
     .eq('department', payload.analysis.department)
     .eq('active', true)
     .limit(1)
@@ -641,6 +585,10 @@ export async function createComplaintInSupabase(payload: {
   const fallbackOwner = departmentDirectory[payload.analysis.department]
   const ownerId = staffRows?.[0]?.id ?? fallbackOwner.ownerId
   const ownerName = staffRows?.[0]?.name ?? payload.analysis.owner ?? fallbackOwner.owner
+  const staffEmail =
+    (staffRows?.[0]?.email ? String(staffRows[0].email).trim() : '') ||
+    (await lookupStaffEmail(sb, ownerId, payload.analysis.department))
+  const studentEmail = await lookupUserEmail(sb, payload.studentId)
 
   const ticketId = `CR-${Math.floor(2510 + (Date.now() % 7400))}`
   const isEmergency = payload.isEmergency || payload.analysis.isEmergency
@@ -679,8 +627,8 @@ export async function createComplaintInSupabase(payload: {
     ai_summary: payload.analysis.summary,
     ai_reasoning: payload.analysis.reasoning,
     ai_confidence: payload.analysis.confidence ?? 0.92,
-    similar_reports_count: payload.analysis.similarReportsCount ?? (isEmergency ? 12 : 4),
-    estimated_impact_students: payload.analysis.estimatedImpactStudents ?? (isEmergency ? 26 : 8),
+    similar_reports_count: payload.analysis.similarReportsCount ?? 0,
+    estimated_impact_students: payload.analysis.estimatedImpactStudents ?? (isEmergency ? 25 : 8),
     self_help: payload.analysis.selfHelp,
   })
   if (compErr) throw new Error(compErr.message)
@@ -782,7 +730,38 @@ export async function createComplaintInSupabase(payload: {
   }
 
   await sb.from('notifications').insert(notifs)
-  return ticketId
+
+  const emailNotifications = await Promise.all([
+    sendComplaintCreatedEmail({
+      studentEmail,
+      studentName: payload.studentName,
+      complaintId: ticketId,
+      title: payload.title,
+      category: payload.analysis.category,
+      priority: payload.analysis.priority,
+      department: payload.analysis.department,
+      eta: payload.analysis.estimatedResolutionText,
+      location: payload.location,
+      ownerName,
+    }),
+    sendComplaintAssignedEmail({
+      staffEmail,
+      staffName: ownerName,
+      complaintId: ticketId,
+      title: payload.title,
+      description: payload.description || payload.title,
+      category: payload.analysis.category,
+      priority: payload.analysis.priority,
+      department: payload.analysis.department,
+      location: payload.location,
+      eta: payload.analysis.estimatedResolutionText,
+      studentName: payload.studentName,
+      studentRollNo: payload.studentRollNo,
+      studentEmail,
+    }),
+  ])
+
+  return { id: ticketId, emailNotifications }
 }
 
 export async function runCampusActionInSupabase(action: string, payload: Record<string, unknown>) {
@@ -826,7 +805,20 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
         kind: 'assignment',
         read: false,
       })
-      return { ok: true }
+      const studentEmail = await lookupUserEmail(sb, comp.student_id)
+      const emailResult = await sendStatusUpdatedEmail({
+        studentEmail,
+        studentName: String(comp.submitted_by || 'Student'),
+        complaintId: id,
+        title: String(comp.title),
+        status: nextStatus as Status,
+        priority: comp.priority as Priority,
+        department: String(comp.department),
+        ownerName: staffName,
+        updatedBy: staffName,
+        note: 'Ticket accepted and scheduled for on-site inspection.',
+      })
+      return { ok: true, emailNotifications: [emailResult] }
     }
 
     case 'update_status': {
@@ -867,7 +859,9 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
                         ? 'Resolved · Awaiting Student Confirmation'
                         : nextStatus === 'in_progress'
                           ? 'In Progress'
-                          : 'Assigned',
+                          : nextStatus === 'under_review'
+                            ? 'Under Review'
+                            : 'Assigned',
                     ...(note ? { detail: note } : {}),
                   }
                 : {}),
@@ -908,7 +902,37 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
         kind: nextStatus === 'resolved' ? 'resolution' : 'progress',
         read: false,
       })
-      return { ok: true }
+
+      const studentEmail = await lookupUserEmail(sb, comp.student_id)
+      const emailResult =
+        nextStatus === 'resolved'
+          ? await sendComplaintResolvedEmail({
+              studentEmail,
+              studentName: String(comp.submitted_by || 'Student'),
+              complaintId: id,
+              title: String(comp.title),
+              priority: comp.priority as Priority,
+              department: String(comp.department),
+              resolvedBy: staffName,
+              resolutionSummary:
+                note ||
+                String(comp.ai_summary || '') ||
+                `${staffName} resolved this issue. Please verify the work and share your rating.`,
+            })
+          : await sendStatusUpdatedEmail({
+              studentEmail,
+              studentName: String(comp.submitted_by || 'Student'),
+              complaintId: id,
+              title: String(comp.title),
+              status: nextStatus,
+              priority: comp.priority as Priority,
+              department: String(comp.department),
+              ownerName: String(comp.owner_name || staffName),
+              updatedBy: staffName,
+              note,
+            })
+
+      return { ok: true, emailNotifications: [emailResult] }
     }
 
     case 'add_remark': {
@@ -1123,7 +1147,7 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
       const department = String(payload.department) as DepartmentName
       const ownerId = String(payload.ownerId)
       const ownerName = String(payload.ownerName)
-      const { data: comp } = await sb.from('complaints').select('status').eq('id', id).single()
+      const { data: comp } = await sb.from('complaints').select('*').eq('id', id).single()
       if (!comp) throw new Error('Complaint not found')
       const { data: deptRow } = await sb.from('departments').select('id').eq('name', department).maybeSingle()
       const nextStatus = comp.status === 'submitted' || comp.status === 'under_review' ? 'assigned' : comp.status
@@ -1159,7 +1183,42 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
         kind: 'assignment',
         read: false,
       })
-      return { ok: true }
+
+      const [staffEmail, studentEmail] = await Promise.all([
+        lookupStaffEmail(sb, ownerId, department),
+        lookupUserEmail(sb, comp.student_id),
+      ])
+      const emailNotifications = await Promise.all([
+        sendComplaintAssignedEmail({
+          staffEmail,
+          staffName: ownerName,
+          complaintId: id,
+          title: String(comp.title),
+          description: String(comp.description || comp.title),
+          category: String(comp.category || 'Campus Support'),
+          priority: comp.priority as Priority,
+          department,
+          location: String(comp.location || 'Campus'),
+          eta: String(comp.estimated_resolution_text || 'Within SLA'),
+          studentName: String(comp.submitted_by || 'Student'),
+          studentRollNo: String(comp.student_roll_no || 'STUDENT'),
+          studentEmail,
+        }),
+        sendStatusUpdatedEmail({
+          studentEmail,
+          studentName: String(comp.submitted_by || 'Student'),
+          complaintId: id,
+          title: String(comp.title),
+          status: nextStatus as Status,
+          priority: comp.priority as Priority,
+          department,
+          ownerName,
+          updatedBy: 'Admin / Principal Office',
+          note: `Reassigned to ${department} (${ownerName}).`,
+        }),
+      ])
+
+      return { ok: true, emailNotifications }
     }
 
     case 'escalate_complaint': {
@@ -1168,8 +1227,8 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
       const reason = String(payload.reason || 'SLA escalation triggered')
       const targetMap: Record<1 | 2 | 3, { roleLabel: string; minHours: number }> = {
         1: { roleLabel: 'Department Head', minHours: 25 },
-        2: { roleLabel: 'Administrative Officer (Dr. Kavita Rao)', minHours: 49 },
-        3: { roleLabel: 'Principal (Prof. S. K. Sharma)', minHours: 73 },
+        2: { roleLabel: 'Administrative Officer', minHours: 49 },
+        3: { roleLabel: 'Principal Office', minHours: 73 },
       }
       const meta = targetMap[targetTier]
       const { data: comp } = await sb.from('complaints').select('*').eq('id', id).single()
@@ -1210,12 +1269,29 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
         kind: 'escalation',
         read: false,
       })
-      return { ok: true }
+      const recipientEmails = await lookupEscalationRecipients(sb, String(comp.department), targetTier)
+      const emailResult = await sendComplaintEscalatedEmail({
+        recipientEmails,
+        complaintId: id,
+        title: String(comp.title),
+        priority: comp.priority as Priority,
+        department: String(comp.department),
+        location: String(comp.location || 'Campus'),
+        tier: targetTier,
+        escalatedTo: meta.roleLabel,
+        reason,
+        hoursElapsed,
+        currentOwner: String(comp.owner_name || comp.department),
+        studentName: String(comp.submitted_by || 'Student'),
+        studentRollNo: String(comp.student_roll_no || 'STUDENT'),
+      })
+      return { ok: true, emailNotifications: [emailResult] }
     }
 
     case 'run_escalation_sweep': {
       const { data: openList } = await sb.from('complaints').select('*').neq('status', 'resolved')
       let escalatedCount = 0
+      const emailNotifications: EmailDispatchResult[] = []
       for (const comp of openList ?? []) {
         const bumped = Number(comp.hours_elapsed) + 24
         const computed = computeEscalationTier(bumped, comp.status as Status)
@@ -1245,11 +1321,29 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
             update_type: 'escalation',
             done: true,
           })
+          const tierNum = computed.tier as 1 | 2 | 3
+          const recipientEmails = await lookupEscalationRecipients(sb, String(comp.department), tierNum)
+          const res = await sendComplaintEscalatedEmail({
+            recipientEmails,
+            complaintId: String(comp.id),
+            title: String(comp.title),
+            priority: comp.priority as Priority,
+            department: String(comp.department),
+            location: String(comp.location || 'Campus'),
+            tier: tierNum,
+            escalatedTo: computed.escalatedTo ?? 'Department Head',
+            reason: `Auto SLA sweep: ${bumped}h elapsed`,
+            hoursElapsed: bumped,
+            currentOwner: String(comp.owner_name || comp.department),
+            studentName: String(comp.submitted_by || 'Student'),
+            studentRollNo: String(comp.student_roll_no || 'STUDENT'),
+          })
+          emailNotifications.push(res)
         } else {
           await sb.from('complaints').update({ hours_elapsed: bumped }).eq('id', comp.id)
         }
       }
-      return { ok: true, escalatedCount }
+      return { ok: true, escalatedCount, emailNotifications }
     }
 
     case 'mark_notification_read': {
@@ -1294,8 +1388,8 @@ export async function runCampusActionInSupabase(action: string, payload: Record<
         designation: String(payload.designation || 'Field Specialist'),
         active: true,
         resolved_count: 0,
-        avg_resolution_hours: 12,
-        rating: 5.0,
+        avg_resolution_hours: 0,
+        rating: 0,
       })
       return { ok: true }
     }

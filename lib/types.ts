@@ -40,6 +40,18 @@ export interface ComplaintFeedback {
   submittedAt: string
 }
 
+export interface ImageAssessmentReport {
+  imageReceived: boolean
+  imageName: string
+  fileSizeKb?: number
+  issueAssessment: string
+  riskAnalysis: string
+  departmentRecommendation: string
+  priorityRecommendation: string
+  disclaimer: string
+  generatedAt: string
+}
+
 export interface TriageAnalysis {
   category: string
   department: DepartmentName
@@ -51,6 +63,7 @@ export interface TriageAnalysis {
   escalationLevel?: string
   summary: string
   executiveSummary?: string
+  recommendedAction?: string
   reasoning: string
   safetyRisk: boolean
   isEmergency: boolean
@@ -62,6 +75,7 @@ export interface TriageAnalysis {
   similarComplaintSummary?: string
   estimatedImpactStudents?: number
   insightsObservations?: string[]
+  imageAssessment?: ImageAssessmentReport
   selfHelp: string[]
   detectedLanguage: 'English' | 'Hindi' | 'Bilingual (Hindi + English)'
   owner: string

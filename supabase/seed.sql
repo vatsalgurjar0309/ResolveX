@@ -1,13 +1,13 @@
--- CampusResolve AI · Optional SQL Seed Data for Supabase
--- You can run this in Supabase SQL Editor OR click "Initialize Database" inside any dashboard.
+-- ResolveX · Clean Production Reference Configuration for Supabase
+-- Seeds only official department configurations and complaint taxonomy (zero demo tickets/users).
 
 INSERT INTO departments (id, name, head_name, head_email, default_sla_hours, active, description) VALUES
-  ('dept-electrical', 'Electrical', 'Er. Rajesh Kulkarni', 'hod.electrical@acropolis.in', 12, true, 'High-voltage panels, MCBs, lighting, HVAC, fans, and lab power circuits.'),
-  ('dept-plumbing', 'Plumbing', 'Er. Mohan Tiwari', 'hod.plumbing@acropolis.in', 18, true, 'Water supply risers, drinking water coolers, washrooms, and drainage lines.'),
-  ('dept-it', 'IT', 'Prof. Nitin Joshi', 'hod.it@acropolis.in', 16, true, 'Campus Wi-Fi access points, LAN switches, smart classrooms, and lab PCs.'),
-  ('dept-hostel', 'Hostel', 'Dr. Rekha Sharma', 'chief.warden@acropolis.in', 24, true, 'Hostel blocks A-D rooms, lifts, mess infrastructure, and common facilities.'),
-  ('dept-admin', 'Administration', 'Prof. Meenakshi Dubey', 'registrar@acropolis.in', 48, true, 'Academic scheduling, classrooms, transport routes, and general campus requests.'),
-  ('dept-security', 'Security', 'Col. Harish Rathore', 'cso@acropolis.in', 4, true, 'Emergency safety response, fire hazards, CCTV surveillance, and gate access.')
+  ('dept-electrical', 'Electrical', 'Head · Electrical Department', 'vatsal.mukesh.gurjar.9na@gmail.com', 12, true, 'High-voltage panels, switchboards, lighting, HVAC, fans, and lab power circuits.'),
+  ('dept-plumbing', 'Plumbing', 'Head · Campus Maintenance & Plumbing', 'maintenance@resolvex.in', 18, true, 'Water supply lines, piping, drinking water tanks, washrooms, and facilities upkeep.'),
+  ('dept-it', 'IT', 'Head · IT Services', 'it@resolvex.in', 16, true, 'Campus Wi-Fi access points, LAN switches, classroom projectors, and lab systems.'),
+  ('dept-hostel', 'Hostel', 'Chief Warden · Hostel Management', 'hostel@resolvex.in', 24, true, 'Hostel blocks, student rooms, lifts, cleanliness, and shared residential facilities.'),
+  ('dept-admin', 'Administration', 'Registrar · Administration', 'administration@resolvex.in', 48, true, 'ID cards, academic records, fee reconciliation, library support, and campus administration.'),
+  ('dept-security', 'Security', 'Chief Security Officer · Security', 'security@resolvex.in', 4, true, 'Emergency safety response, fire/smoke dispatch, CCTV surveillance, medical, and gate control.')
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO complaint_categories (id, name, default_department, default_priority, active) VALUES

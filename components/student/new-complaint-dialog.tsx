@@ -21,6 +21,8 @@ import { cn } from '@/lib/utils'
 import { campusBuildings, type TriageAnalysis, type VoiceLanguage } from '@/lib/types'
 import { PriorityLabel } from '@/components/cas-ui'
 import { AiAnalysisPipeline } from '@/components/ai-decision-engine'
+import { ImageAssessmentPanel } from '@/components/student/image-assessment-panel'
+import { buildImageAssessmentReport } from '@/lib/intelligence/image-assessment'
 
 const inputClass =
   'h-10 w-full rounded-lg border border-input bg-card px-3 text-sm outline-none transition-colors placeholder:text-muted-foreground focus:border-primary focus:ring-3 focus:ring-primary/15'
@@ -99,6 +101,7 @@ export function NewComplaintDialog({
   const [voiceHint, setVoiceHint] = useState<string | null>(null)
   const [imageDataUrl, setImageDataUrl] = useState<string | undefined>()
   const [imageName, setImageName] = useState<string | undefined>()
+  const [imageSizeBytes, setImageSizeBytes] = useState<number | undefined>()
   const [analysis, setAnalysis] = useState<TriageAnalysis | null>(null)
   const [analyzingStep, setAnalyzingStep] = useState(0)
   const [isAnalyzingView, setIsAnalyzingView] = useState(false)
@@ -134,6 +137,7 @@ export function NewComplaintDialog({
     setVoiceHint(null)
     setImageDataUrl(undefined)
     setImageName(undefined)
+    setImageSizeBytes(undefined)
     setAnalysis(null)
     setAnalyzingStep(0)
     setIsAnalyzingView(false)
@@ -232,6 +236,7 @@ export function NewComplaintDialog({
       if (typeof reader.result === 'string') {
         setImageDataUrl(reader.result)
         setImageName(file.name)
+        setImageSizeBytes(file.size)
         setError(null)
       }
     }
@@ -260,6 +265,8 @@ export function NewComplaintDialog({
           details: description.trim(),
           isEmergency,
           languageHint: voiceLang,
+          imageName,
+          imageSizeBytes,
         }),
       })
 
@@ -379,9 +386,11 @@ export function NewComplaintDialog({
               <div>
                 <p className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-primary-foreground/70 uppercase">
                   <Route className="size-3.5 text-[#d4895c]" aria-hidden />
-                  AI Identified Department & Owner
+                  ResolveX Recommended Department &amp; Owner
                 </p>
-                <p className="mt-0.5 font-serif text-xl font-semibold">{analysis.department}</p>
+                <p className="mt-0.5 font-serif text-xl font-semibold">
+                  {analysis.displayDepartment ?? analysis.department}
+                </p>
                 <p className="text-xs text-primary-foreground/80">Assigned Officer: {analysis.owner}</p>
               </div>
               <div className="text-right">
@@ -413,16 +422,41 @@ export function NewComplaintDialog({
               <div className="flex flex-col gap-1 px-4 py-3">
                 <dt className="text-[11px] text-muted-foreground uppercase">Similar / Confidence</dt>
                 <dd className="font-mono text-xs font-semibold">
-                  {analysis.similarReportsCount ?? 14} cases · {Math.round(analysis.confidence * 100)}%
+                  {analysis.similarReportsCount ?? 0} cases · {Math.round(analysis.confidence * 100)}%
                 </dd>
               </div>
             </dl>
 
             <div className="flex flex-col gap-2 px-5 py-4">
-              <p className="text-sm font-medium">{analysis.summary}</p>
+              <p className="text-sm font-medium">{analysis.executiveSummary ?? analysis.summary}</p>
               <p className="text-xs leading-relaxed text-muted-foreground">{analysis.reasoning}</p>
+              {analysis.recommendedAction && (
+                <div className="mt-2 rounded-xl bg-surface/65 px-4 py-3 text-xs">
+                  <span className="font-semibold text-copper uppercase">Recommended Action: </span>
+                  <span className="text-foreground">{analysis.recommendedAction}</span>
+                </div>
+              )}
             </div>
           </div>
+
+          {imageName && (
+            <ImageAssessmentPanel
+              report={
+                analysis.imageAssessment ??
+                buildImageAssessmentReport({
+                  imageName,
+                  fileSizeBytes: imageSizeBytes,
+                  title: title.trim(),
+                  location: combinedLocation,
+                  details: description.trim(),
+                  analysis,
+                })
+              }
+              imageDataUrl={imageDataUrl}
+              complaintTitle={title.trim()}
+              complaintLocation={combinedLocation}
+            />
+          )}
 
           {(analysis.isEmergency || analysis.emergencyKeywords.length > 0) && (
             <div className="flex flex-col gap-2 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3.5 text-danger">
@@ -468,7 +502,7 @@ export function NewComplaintDialog({
               onClick={handleConfirm}
               className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground hover:bg-primary/90"
             >
-              Confirm & Dispatch to {analysis.department}
+              Confirm & Dispatch to {analysis.displayDepartment ?? analysis.department}
             </button>
           </div>
         </div>
@@ -627,10 +661,10 @@ export function NewComplaintDialog({
             </div>
           </div>
 
-          {/* Image Upload */}
+          {/* Optional Image Upload & Preliminary Image Assessment */}
           <div className="flex flex-col gap-2">
             <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Photo Evidence <span className="font-normal lowercase">(optional, max 2 MB)</span>
+              Optional Image Upload <span className="font-normal lowercase">(max 2 MB · intake assessment)</span>
             </span>
             <input
               ref={fileInputRef}
@@ -640,26 +674,45 @@ export function NewComplaintDialog({
               className="hidden"
             />
             {imageDataUrl ? (
-              <div className="flex items-center justify-between gap-4 rounded-xl border bg-background p-3">
-                <div className="flex items-center gap-3">
-                  <img src={imageDataUrl} alt="Uploaded issue preview" className="size-14 rounded-lg border object-cover" />
-                  <div>
-                    <p className="text-xs font-semibold">{imageName ?? 'Attached photo'}</p>
-                    <p className="text-[11px] text-muted-foreground">Included with AI & Staff inspection</p>
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-4 rounded-xl border bg-background p-3">
+                  <div className="flex items-center gap-3">
+                    <img src={imageDataUrl} alt="Uploaded issue preview" className="size-14 rounded-lg border object-cover" />
+                    <div>
+                      <p className="text-xs font-semibold">{imageName ?? 'Attached photo'}</p>
+                      <p className="text-[11px] text-success font-medium">
+                        Image Received · Ready for assessment report
+                      </p>
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImageDataUrl(undefined)
+                      setImageName(undefined)
+                      setImageSizeBytes(undefined)
+                      if (fileInputRef.current) fileInputRef.current.value = ''
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs text-danger hover:bg-danger-soft"
+                  >
+                    <Trash2 className="size-3.5" aria-hidden />
+                    Remove
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImageDataUrl(undefined)
-                    setImageName(undefined)
-                    if (fileInputRef.current) fileInputRef.current.value = ''
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs text-danger hover:bg-danger-soft"
-                >
-                  <Trash2 className="size-3.5" aria-hidden />
-                  Remove
-                </button>
+                {imageName && title.trim().length >= 3 && (
+                  <ImageAssessmentPanel
+                    report={buildImageAssessmentReport({
+                      imageName,
+                      fileSizeBytes: imageSizeBytes,
+                      title: title.trim(),
+                      location: combinedLocation,
+                      details: description.trim(),
+                    })}
+                    imageDataUrl={imageDataUrl}
+                    complaintTitle={title.trim()}
+                    complaintLocation={combinedLocation}
+                  />
+                )}
               </div>
             ) : (
               <button
@@ -668,7 +721,7 @@ export function NewComplaintDialog({
                 className="flex items-center justify-center gap-2 rounded-xl border border-dashed bg-background px-4 py-4 text-xs font-medium text-muted-foreground transition-colors hover:border-copper hover:bg-surface/60 hover:text-foreground"
               >
                 <Camera className="size-4 text-copper" aria-hidden />
-                <span>Upload photo of the issue</span>
+                <span>Upload optional photo for intake assessment</span>
                 <Upload className="size-3.5" aria-hidden />
               </button>
             )}

@@ -137,10 +137,18 @@ export function StaffQueue() {
 
   const avgRating = useMemo(() => {
     const rated = resolvedTickets.filter((t) => t.feedback?.staffRating)
-    if (rated.length === 0) return '4.7'
+    if (rated.length === 0) return null
     const sum = rated.reduce((s, t) => s + (t.feedback?.staffRating ?? 0), 0)
     return (sum / rated.length).toFixed(1)
   }, [resolvedTickets])
+
+  const assignedIssuesCount = useMemo(
+    () =>
+      openTickets.filter(
+        (t) => t.acceptedByStaff || t.status === 'assigned' || t.status === 'in_progress',
+      ).length,
+    [openTickets],
+  )
 
   const navItems: NavItem[] = [
     { id: 'command', label: 'Mission Control', icon: Inbox, badge: openTickets.length },
@@ -192,9 +200,9 @@ export function StaffQueue() {
           {/* 4 Spacious Mission Control Stats */}
           <div className="grid grid-cols-2 gap-x-8 gap-y-8 border-y border-border/40 py-8 lg:grid-cols-4 lg:divide-x lg:divide-border/40">
             <Stat
-              label="Today's Priority Tasks"
+              label="Today's Work"
               value={<CountUpNumber value={todaysPriorityCount} />}
-              hint={`${openTickets.length} total active queue`}
+              hint={`${openTickets.length} active in priority queue`}
             />
             <div className="lg:pl-8">
               <Stat
@@ -206,18 +214,18 @@ export function StaffQueue() {
             </div>
             <div className="lg:pl-8">
               <Stat
-                label="Upcoming SLA Breaches"
-                value={<CountUpNumber value={escalationAlerts.length} />}
+                label="Assigned Issues"
+                value={<CountUpNumber value={assignedIssuesCount} />}
                 tone={escalationAlerts.length > 0 ? 'warning' : 'success'}
-                hint=">=75% SLA elapsed or escalated"
+                hint={`${escalationAlerts.length} SLA alert${escalationAlerts.length === 1 ? '' : 's'} active`}
               />
             </div>
             <div className="lg:pl-8">
               <Stat
-                label="Verified Rating"
-                value={`${avgRating} ★`}
+                label="Resolution Statistics"
+                value={avgRating ? `${resolvedTickets.length} · ${avgRating}★` : `${resolvedTickets.length} solved`}
                 tone="copper"
-                hint={`${resolvedTickets.length} verified completions`}
+                hint={avgRating ? 'Solved tickets & avg student rating' : 'Student feedback pending first close'}
               />
             </div>
           </div>
@@ -268,7 +276,7 @@ export function StaffQueue() {
               <div className="flex flex-col gap-3.5 lg:sticky lg:top-24 lg:col-span-4">
                 <div className="flex items-center justify-between px-1">
                   <p className="text-[11px] font-semibold tracking-[0.16em] text-muted-foreground uppercase">
-                    Department Queue ({priorityQueue.length})
+                    Priority Queue ({priorityQueue.length})
                   </p>
                   {escalationAlerts.length > 0 && (
                     <button

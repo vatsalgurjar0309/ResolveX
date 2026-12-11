@@ -62,11 +62,12 @@ export function AdminOverview() {
       ).length
       const sla =
         deptAll.length === 0 ? 100 : Math.max(60, Math.round(((deptAll.length - overdue) / deptAll.length) * 100))
-      const deptStaff = staff.filter((s) => s.department === dept)
+      const deptResolved = deptAll.filter((c) => c.status === 'resolved')
+      const resolvedWithHours = deptResolved.filter((c) => typeof c.resolutionHours === 'number')
       const avgHours =
-        deptStaff.length > 0
-          ? Math.round(deptStaff.reduce((s, m) => s + m.avgResolutionHours, 0) / deptStaff.length)
-          : 18
+        resolvedWithHours.length > 0
+          ? Math.round(resolvedWithHours.reduce((s, c) => s + (c.resolutionHours ?? 0), 0) / resolvedWithHours.length)
+          : 0
       return { name: dept, open, active: open, resolved, avgHours, sla }
     })
   }, [complaints, staff])
@@ -111,13 +112,27 @@ export function AdminOverview() {
   }, [complaints])
 
   const avgResolutionHours = useMemo(() => {
-    const hours = resolvedComplaints.map((c) => c.resolutionHours ?? 14)
-    if (hours.length === 0) return 15
+    const hours = resolvedComplaints
+      .map((c) => c.resolutionHours)
+      .filter((h): h is number => typeof h === 'number')
+    if (hours.length === 0) return 0
     return Math.round(hours.reduce((s, h) => s + h, 0) / hours.length)
   }, [resolvedComplaints])
 
+  const criticalOpenCount = useMemo(
+    () => activeComplaints.filter((c) => c.priority === 'critical' || c.isEmergency).length,
+    [activeComplaints],
+  )
+
+  const resolvedTodayCount = useMemo(() => {
+    const todayPrefix = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(new Date())
+    return resolvedComplaints.filter(
+      (c) => Boolean(c.resolvedAt && c.resolvedAt.startsWith(todayPrefix)),
+    ).length
+  }, [resolvedComplaints])
+
   const campusHealthScore = useMemo(() => {
-    if (complaints.length === 0) return 96
+    if (complaints.length === 0) return 100
     const avgSla =
       departmentMetrics.reduce((sum, d) => sum + d.sla, 0) / Math.max(1, departmentMetrics.length)
     const escalationPenalty = escalatedComplaints.length * 3
@@ -126,6 +141,9 @@ export function AdminOverview() {
   }, [complaints.length, departmentMetrics, escalatedComplaints.length, emergencyComplaints.length])
 
   const operationalStatus = useMemo(() => {
+    if (complaints.length === 0) {
+      return { label: 'Ready', toneClass: 'bg-success-soft text-success' }
+    }
     if (campusHealthScore >= 88) {
       return { label: 'Excellent', toneClass: 'bg-success-soft text-success' }
     }
@@ -250,32 +268,41 @@ export function AdminOverview() {
                       </div>
 
                       <div className="grid grid-cols-2 gap-4 sm:gap-5">
-                        <div className="rounded-2xl bg-surface/60 px-6 py-5">
+                        <div className="rounded-2xl bg-surface/60 px-6 py-4">
                           <p className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                            Resolution Rate
+                            Open Issues
                           </p>
-                          <p className="mt-1.5 font-serif text-3xl font-semibold text-success tabular-nums">
-                            {complaints.length > 0 ? (
-                              <CountUpNumber
-                                value={Math.round((resolvedComplaints.length / complaints.length) * 100)}
-                                suffix="%"
-                              />
-                            ) : (
-                              '100%'
-                            )}
+                          <p className="mt-1 font-serif text-3xl font-semibold text-warning tabular-nums">
+                            <CountUpNumber value={activeComplaints.length} />
                           </p>
                         </div>
-                        <div className="rounded-2xl bg-surface/60 px-6 py-5">
+                        <div className="rounded-2xl bg-surface/60 px-6 py-4">
                           <p className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
-                            Active Emergencies
+                            Critical Issues
                           </p>
                           <p
                             className={cn(
-                              'mt-1.5 font-serif text-3xl font-semibold tabular-nums',
-                              emergencyComplaints.length > 0 ? 'text-danger' : 'text-success',
+                              'mt-1 font-serif text-3xl font-semibold tabular-nums',
+                              criticalOpenCount > 0 ? 'text-danger' : 'text-success',
                             )}
                           >
-                            <CountUpNumber value={emergencyComplaints.length} />
+                            <CountUpNumber value={criticalOpenCount} />
+                          </p>
+                        </div>
+                        <div className="rounded-2xl bg-surface/60 px-6 py-4">
+                          <p className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+                            Resolved Today
+                          </p>
+                          <p className="mt-1 font-serif text-3xl font-semibold text-success tabular-nums">
+                            <CountUpNumber value={resolvedTodayCount} />
+                          </p>
+                        </div>
+                        <div className="rounded-2xl bg-surface/60 px-6 py-4">
+                          <p className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+                            Avg Resolution Time
+                          </p>
+                          <p className="mt-1 font-serif text-3xl font-semibold text-copper tabular-nums">
+                            <CountUpNumber value={avgResolutionHours} suffix="h" />
                           </p>
                         </div>
                       </div>
@@ -433,7 +460,13 @@ export function AdminOverview() {
                         </div>
                       </div>
                       <div className="mt-6 h-64">
-                        <VolumeChart data={dailyVolumeTrend} variant={chartMode} />
+                        {dailyVolumeTrend.length === 0 ? (
+                          <div className="flex h-full items-center justify-center rounded-2xl bg-surface/40 text-xs text-muted-foreground">
+                            No submissions recorded yet — live trend renders on first complaint.
+                          </div>
+                        ) : (
+                          <VolumeChart data={dailyVolumeTrend} variant={chartMode} />
+                        )}
                       </div>
                     </Card>
 
@@ -461,25 +494,29 @@ export function AdminOverview() {
                   <div className="grid gap-8 lg:grid-cols-2">
                     <Card className="p-8">
                       <h3 className="font-serif text-xl font-semibold">Most Common Issues</h3>
-                      <ul className="mt-6 flex flex-col gap-4">
-                        {categoryStats.slice(0, 5).map((c) => {
-                          const pct = Math.round((c.value / Math.max(1, analyticsComplaints.length)) * 100)
-                          return (
-                            <li key={c.name} className="flex flex-col gap-2">
-                              <div className="flex justify-between text-xs">
-                                <span className="font-medium text-foreground">{c.name}</span>
-                                <span className="font-mono font-semibold text-muted-foreground">{c.value}</span>
-                              </div>
-                              <div className="h-2 overflow-hidden rounded-full bg-surface">
-                                <div
-                                  className="h-full rounded-full bg-primary transition-all duration-700 ease-out"
-                                  style={{ width: `${pct}%` }}
-                                />
-                              </div>
-                            </li>
-                          )
-                        })}
-                      </ul>
+                      {categoryStats.length === 0 ? (
+                        <p className="mt-6 text-xs text-muted-foreground">No categories logged yet.</p>
+                      ) : (
+                        <ul className="mt-6 flex flex-col gap-4">
+                          {categoryStats.slice(0, 5).map((c) => {
+                            const pct = Math.round((c.value / Math.max(1, analyticsComplaints.length)) * 100)
+                            return (
+                              <li key={c.name} className="flex flex-col gap-2">
+                                <div className="flex justify-between text-xs">
+                                  <span className="font-medium text-foreground">{c.name}</span>
+                                  <span className="font-mono font-semibold text-muted-foreground">{c.value}</span>
+                                </div>
+                                <div className="h-2 overflow-hidden rounded-full bg-surface">
+                                  <div
+                                    className="h-full rounded-full bg-primary transition-all duration-700 ease-out"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </li>
+                            )
+                          })}
+                        </ul>
+                      )}
                     </Card>
 
                     <Card className="p-8">
@@ -487,21 +524,25 @@ export function AdminOverview() {
                         <MapPin className="size-4 text-copper" aria-hidden />
                         Problem-Prone Locations
                       </h3>
-                      <ul className="mt-6 flex flex-col divide-y divide-border/35">
-                        {locationHotspots.map((loc, i) => (
-                          <li
-                            key={loc.location}
-                            className="flex items-center justify-between py-3.5 text-xs first:pt-0 last:pb-0 sm:text-sm"
-                          >
-                            <span className="font-medium text-foreground">
-                              {i + 1}. {loc.location}
-                            </span>
-                            <span className="rounded-full bg-accent-soft px-3 py-0.5 font-mono text-xs font-semibold text-copper">
-                              {loc.count}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
+                      {locationHotspots.length === 0 ? (
+                        <p className="mt-6 text-xs text-muted-foreground">No building hotspots recorded yet.</p>
+                      ) : (
+                        <ul className="mt-6 flex flex-col divide-y divide-border/35">
+                          {locationHotspots.map((loc, i) => (
+                            <li
+                              key={loc.location}
+                              className="flex items-center justify-between py-3.5 text-xs first:pt-0 last:pb-0 sm:text-sm"
+                            >
+                              <span className="font-medium text-foreground">
+                                {i + 1}. {loc.location}
+                              </span>
+                              <span className="rounded-full bg-accent-soft px-3 py-0.5 font-mono text-xs font-semibold text-copper">
+                                {loc.count}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </Card>
                   </div>
 

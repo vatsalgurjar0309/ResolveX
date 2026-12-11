@@ -115,8 +115,8 @@ SUPABASE_SERVICE_ROLE_KEY=your-service-role-key`}
             Initialize Acropolis Campus Records
           </h2>
           <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-            Your Supabase tables are live and empty. Populate initial departments, staff members, demo accounts, and campus
-            records into PostgreSQL with one click, or start submitting fresh complaints directly.
+            Your Supabase tables are live and empty. Populate official departments, staff offices, and registered
+            campus accounts with one click, or register as a student to start submitting issues directly.
           </p>
           {seedErr && <p className="mt-3 rounded-lg bg-danger-soft px-4 py-2.5 text-xs text-danger">{seedErr}</p>}
           <div className="mt-6 flex flex-wrap gap-3">

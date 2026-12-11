@@ -5,12 +5,42 @@ export const departmentDirectory: Record<
   DepartmentName,
   { ownerId: string; owner: string; head: string; slaDefault: number }
 > = {
-  Electrical: { ownerId: 'staff-elec-1', owner: 'Suresh Kumar', head: 'Er. Rajesh Kulkarni', slaDefault: 12 },
-  Plumbing: { ownerId: 'staff-plumb-1', owner: 'Ramesh Yadav', head: 'Er. Mohan Tiwari', slaDefault: 18 },
-  IT: { ownerId: 'staff-it-1', owner: 'Rahul Verma', head: 'Prof. Nitin Joshi', slaDefault: 16 },
-  Hostel: { ownerId: 'staff-hostel-1', owner: 'Lakshmi Menon', head: 'Dr. Rekha Sharma', slaDefault: 24 },
-  Administration: { ownerId: 'staff-admin-1', owner: 'Dr. Anil Gupta', head: 'Prof. Meenakshi Dubey', slaDefault: 48 },
-  Security: { ownerId: 'staff-sec-1', owner: 'Vikram Singh', head: 'Col. Harish Rathore', slaDefault: 4 },
+  Electrical: {
+    ownerId: 'staff-electrical',
+    owner: 'Electrical Department',
+    head: 'Head · Electrical Department',
+    slaDefault: 12,
+  },
+  Plumbing: {
+    ownerId: 'staff-maintenance',
+    owner: 'Maintenance',
+    head: 'Head · Campus Maintenance & Plumbing',
+    slaDefault: 18,
+  },
+  IT: {
+    ownerId: 'staff-it',
+    owner: 'IT Services',
+    head: 'Head · IT Services',
+    slaDefault: 16,
+  },
+  Hostel: {
+    ownerId: 'staff-hostel',
+    owner: 'Hostel Management',
+    head: 'Chief Warden · Hostel Management',
+    slaDefault: 24,
+  },
+  Administration: {
+    ownerId: 'staff-administration',
+    owner: 'Administration',
+    head: 'Registrar · Campus Administration',
+    slaDefault: 48,
+  },
+  Security: {
+    ownerId: 'staff-security',
+    owner: 'Security',
+    head: 'Chief Security Officer · Security',
+    slaDefault: 4,
+  },
 }
 
 export const departmentList = Object.keys(departmentDirectory) as [DepartmentName, ...DepartmentName[]]

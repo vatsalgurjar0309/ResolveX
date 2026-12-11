@@ -54,7 +54,7 @@ export function LiveTrackerSection() {
   const [complaints, setComplaints] = useState<PublicTrackComplaint[]>([])
   const [configured, setConfigured] = useState(true)
   const [schemaReady, setSchemaReady] = useState(true)
-  const [query, setQuery] = useState('CR-2504')
+  const [query, setQuery] = useState('')
 
   useEffect(() => {
     fetch('/api/campus/track')
@@ -96,7 +96,7 @@ export function LiveTrackerSection() {
               Track Any Campus Ticket in Real Time
             </h2>
             <p className="text-sm text-muted-foreground">
-              Enter a ticket ID or pick a sample below to inspect its 5-stage accountability pipeline.
+              Enter a ticket ID or keyword to inspect its live 5-stage accountability pipeline.
             </p>
           </div>
 
@@ -108,7 +108,7 @@ export function LiveTrackerSection() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 aria-label="Search complaint ID or keyword"
-                placeholder="Search e.g. CR-2504, CR-2499, CR-2495..."
+                placeholder="Search by Ticket ID or issue keyword..."
                 className="h-11 w-full rounded-lg border bg-background pr-3 pl-10 text-sm outline-none focus:border-primary focus:ring-3 focus:ring-primary/15"
               />
             </div>
@@ -134,7 +134,7 @@ export function LiveTrackerSection() {
           <div className="mt-6 rounded-xl border border-dashed bg-surface/40 px-5 py-6 text-xs text-muted-foreground">
             {!configured || !schemaReady
               ? 'Connect Supabase in .env.local and run supabase/schema.sql to track live campus tickets here.'
-              : 'No complaints found in Supabase yet. Open Student Portal to initialize sample campus records or submit your first complaint.'}
+              : 'No complaints logged yet. Sign in to the Student Portal to submit your first campus complaint.'}
           </div>
         )}
 

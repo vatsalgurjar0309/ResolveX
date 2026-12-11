@@ -31,42 +31,32 @@ const roleConfig: Record<
     icon: GraduationCap,
     subtitle: 'Report issues via text, photo, or Hindi/English voice and track live resolution.',
     redirect: '/student',
-    idHint: 'e.g. 0827CS231018 or aanya@acropolis.in',
+    idHint: 'Enrollment number or institutional email',
   },
   staff: {
     label: 'Staff Login',
     icon: Wrench,
-    subtitle: 'Manage department priority queues across Electrical, Plumbing, IT, Hostel, Admin & Security.',
+    subtitle: 'Manage department priority queues across Electrical, Maintenance, IT, Hostel, Administration & Security.',
     redirect: '/staff',
-    idHint: 'e.g. staff-elec-1 or suresh.electrical@acropolis.in',
+    idHint: 'Department staff email or ID',
   },
   admin: {
     label: 'Admin / Principal',
     icon: ShieldCheck,
-    subtitle: 'Monitor campus SLAs, 24h/48h/72h escalations, analytics, and operational reports.',
+    subtitle: 'Monitor campus health score, SLAs, 24h/48h/72h escalations, analytics, and reports.',
     redirect: '/admin',
-    idHint: 'e.g. admin-ao or kavita.ao@acropolis.in',
+    idHint: 'Administrator email or ID',
   },
 }
 
-const credentialReference: Record<UserRole, { id: string; email: string; roleNote: string; pwHint: string }[]> = {
-  student: [
-    { id: '0827CS231018', email: 'aanya@acropolis.in', roleNote: 'Aanya Mehta · B.Tech CSE', pwHint: 'student123' },
-    { id: '0827EC231044', email: 'dev@acropolis.in', roleNote: 'Dev Patel · B.Tech ECE', pwHint: 'student123' },
-  ],
-  staff: [
-    { id: 'staff-elec-1', email: 'suresh.electrical@acropolis.in', roleNote: 'Suresh Kumar · Electrical', pwHint: 'staff123' },
-    { id: 'staff-plumb-1', email: 'ramesh.plumbing@acropolis.in', roleNote: 'Ramesh Yadav · Plumbing', pwHint: 'staff123' },
-    { id: 'staff-it-1', email: 'rahul.it@acropolis.in', roleNote: 'Rahul Verma · IT', pwHint: 'staff123' },
-    { id: 'staff-hostel-1', email: 'lakshmi.hostel@acropolis.in', roleNote: 'Lakshmi Menon · Hostel', pwHint: 'staff123' },
-    { id: 'staff-admin-1', email: 'anil.admin@acropolis.in', roleNote: 'Dr. Anil Gupta · Admin', pwHint: 'staff123' },
-    { id: 'staff-sec-1', email: 'vikram.security@acropolis.in', roleNote: 'Vikram Singh · Security', pwHint: 'staff123' },
-  ],
-  admin: [
-    { id: 'admin-ao', email: 'kavita.ao@acropolis.in', roleNote: 'Dr. Kavita Rao · Admin Officer', pwHint: 'admin123' },
-    { id: 'admin-principal', email: 'principal@acropolis.in', roleNote: 'Prof. S. K. Sharma · Principal', pwHint: 'principal123' },
-  ],
-}
+const departmentDirectorySummary = [
+  'Electrical Department',
+  'IT Services',
+  'Maintenance & Plumbing',
+  'Security',
+  'Administration',
+  'Hostel Management',
+]
 
 export function AuthPortal({
   initialRole = 'student',
@@ -177,14 +167,18 @@ export function AuthPortal({
           <div className="rounded-xl border bg-card p-5 shadow-card">
             <div className="flex items-center gap-2 text-xs font-semibold tracking-wider text-copper uppercase">
               <KeyRound className="size-3.5" aria-hidden />
-              Registered {role.toUpperCase()} IDs
+              Authenticated Portal Access
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">
+            <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
               {!configured || !schemaReady
                 ? 'Connect Supabase and run supabase/schema.sql first.'
                 : emptyDatabase
-                  ? 'Your Supabase tables are empty. Initialize demo accounts or register a new student.'
-                  : 'Click a row to prefill its ID, then enter the password and sign in.'}
+                  ? 'Supabase tables are initialized and ready to populate official departments and accounts.'
+                  : role === 'student'
+                    ? 'Students sign in with their registered university email or enrollment number, or create a new account under Student Registration.'
+                    : role === 'staff'
+                      ? 'Authorized staff members sign in with their assigned department credentials to manage live dispatch queues.'
+                      : 'Authorized administrators sign in to access campus analytics, health scoring, and SLA oversight.'}
             </p>
             {configured && schemaReady && emptyDatabase && (
               <button
@@ -199,31 +193,14 @@ export function AuthPortal({
                 }}
                 className="mt-3 inline-flex h-9 w-full items-center justify-center rounded-lg bg-primary px-4 text-xs font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
               >
-                {seeding ? 'Initializing Campus Accounts…' : 'Initialize Campus Accounts & Records'}
+                {seeding ? 'Initializing Campus Configuration…' : 'Initialize Campus Departments & Accounts'}
               </button>
             )}
-            <div className="mt-3 flex max-h-64 flex-col gap-2 overflow-y-auto pr-1">
-              {credentialReference[role].map((acc) => (
-                <button
-                  key={acc.id}
-                  type="button"
-                  onClick={() => {
-                    setMode('login')
-                    setIdentifier(acc.id)
-                    setError(null)
-                  }}
-                  className="flex items-center justify-between gap-3 rounded-lg border bg-background px-3.5 py-2.5 text-left transition-colors hover:border-copper/60 hover:bg-surface"
-                >
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold">
-                      {acc.roleNote}
-                    </p>
-                    <p className="truncate font-mono text-[11px] text-muted-foreground">
-                      ID: {acc.id} · Pass: {acc.pwHint}
-                    </p>
-                  </div>
-                  <span className="shrink-0 text-[11px] font-semibold text-copper">Use ID</span>
-                </button>
+            <div className="mt-4 flex flex-wrap gap-1.5">
+              {departmentDirectorySummary.map((dept) => (
+                <span key={dept} className="rounded-full bg-surface px-2.5 py-1 text-[11px] font-medium text-foreground">
+                  {dept}
+                </span>
               ))}
             </div>
           </div>
